@@ -44,9 +44,12 @@ patchelf --set-rpath '$ORIGIN/../lib' "$STAGE/bin/.vena-unwrapped"
 
 cat > "$STAGE/bin/vena" <<'EOF'
 #!/bin/sh
-set -eu
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-export LD_LIBRARY_PATH="$HERE/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [ -n "$LD_LIBRARY_PATH" ]; then
+  export LD_LIBRARY_PATH="$HERE/../lib:$LD_LIBRARY_PATH"
+else
+  export LD_LIBRARY_PATH="$HERE/../lib"
+fi
 export VENA_TRAY="$HERE/vena-tray"
 export VENA_BIN="$HERE/vena"
 export VENA_ICON="$HERE/../share/icons/hicolor/scalable/apps/vena.svg"
