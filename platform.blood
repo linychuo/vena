@@ -1,0 +1,202 @@
+namespace vena
+
+/// XDG config home used for the systemd user environment.d file.
+pub fn config_home() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(x) => x
+        .None => {
+            let h = std.sys.Env.var("HOME") ?? "."
+            "${h}/.config"
+        }
+    }
+}
+
+fn run_cmd(program: str, args: [str]) -> std.Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    let _ = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => return .Err("${program}: ${std.text.trim(output.stderr)}")
+        std.sys.IoError { .. } => return .Err("cannot run $program")
+    }
+    .Ok(())
+}
+
+fn gnome_set(enable: bool, port: u64) -> std.Result<str, str> needs { std.sys.Process } {
+    if enable {
+        let ps = "${port}"
+        let ignore = "['localhost', '127.0.0.0/8', '::1']"
+        run_cmd("gsettings", ["set", "org.gnome.system.proxy", "mode", "manual"])?
+        run_cmd("gsettings", ["set", "org.gnome.system.proxy.http", "host", "127.0.0.1"])?
+        run_cmd("gsettings", ["set", "org.gnome.system.proxy.http", "port", ps.clone()])?
+        run_cmd("gsettings", ["set", "org.gnome.system.proxy.https", "host", "127.0.0.1"])?
+        run_cmd("gsettings", ["set", "org.gnome.system.proxy.https", "port", ps.clone()])?
+        run_cmd("gsettings", ["set", "org.gnome.system.proxy", "ignore-hosts", ignore])?
+        .Ok("system proxy on 127.0.0.1:${port} (gnome)")
+    } else {
+        run_cmd("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"])?
+        .Ok("system proxy off (gnome)")
+    }
+}
+
+fn kde_tool_set(tool: str, enable: bool, port: u64) -> std.Result<str, str> needs { std.sys.Process } {
+    if enable {
+        let url = "http://127.0.0.1:${port}"
+        run_cmd(tool, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"])?
+        run_cmd(tool, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", url.clone()])?
+        run_cmd(tool, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", url.clone()])?
+        run_cmd(tool, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "noProxyFor", "localhost,127.0.0.0/8,::1"])?
+    } else {
+        run_cmd(tool, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"])?
+    }
+    match run_cmd("dbus-send", ["--session", "--dest=org.kde.kded6", "--object-path=/kded6/kded", "--type=signal", "/kded6/kded", "org.kde.kded6.reparseConfiguration"]) {
+        .Ok(()) => ()
+        .Err(_) => ()
+    }
+    if enable {
+        .Ok("system proxy on 127.0.0.1:${port} (${tool})")
+    } else {
+        .Ok("system proxy off (${tool})")
+    }
+}
+
+pub fn proxy_env_file_text(port: u64) -> str {
+    let http = "http://127.0.0.1:${port}"
+    let socks = "socks5h://127.0.0.1:${port}"
+    let no_proxy = "localhost,127.0.0.1,::1"
+    "http_proxy=${http}\nhttps_proxy=${http}\nall_proxy=${socks}\nno_proxy=${no_proxy}\nHTTP_PROXY=${http}\nHTTPS_PROXY=${http}\nALL_PROXY=${socks}\nNO_PROXY=${no_proxy}\n"
+}
+
+fn systemd_set(config_home_dir: str, enable: bool, port: u64) -> std.Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let env_dir = "${config_home_dir}/environment.d"
+    let env_file = "${env_dir}/50-vena-proxy.conf"
+    let http = "http://127.0.0.1:${port}"
+    let socks = "socks5h://127.0.0.1:${port}"
+    let no_proxy = "localhost,127.0.0.1,::1"
+    if enable {
+        let dir_ok = try {
+            std.sys.Fs.make_dir_all(env_dir)?
+            true
+        } catch {
+            _ => false
+        }
+        if !dir_ok {
+            return .Err("cannot create ${env_dir}")
+        }
+        let file_ok = try {
+            std.sys.write_text(env_file, proxy_env_file_text(port))?
+            true
+        } catch {
+            _ => false
+        }
+        if !file_ok {
+            return .Err("cannot write ${env_file}")
+        }
+        let args = [
+            "--user", "set-environment",
+            "http_proxy=${http}", "https_proxy=${http}", "all_proxy=${socks}", "no_proxy=${no_proxy}",
+            "HTTP_PROXY=${http}", "HTTPS_PROXY=${http}", "ALL_PROXY=${socks}", "NO_PROXY=${no_proxy}",
+        ]
+        match run_cmd("systemctl", args) {
+            .Ok(()) => .Ok("system proxy on 127.0.0.1:${port} (systemd user environment; new apps)")
+            .Err(e) => {
+                let _ = std.sys.Fs.remove(env_file) catch { _ => () }
+                return .Err(e)
+            }
+        }
+    } else {
+        let _ = std.sys.Fs.remove(env_file) catch { _ => () }
+        run_cmd("systemctl", ["--user", "unset-environment", "http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"])?
+        .Ok("system proxy off (systemd user environment)")
+    }
+}
+
+fn macos_service() -> std.Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("networksetup")
+    std.sys.arg(mut cmd, "-listallnetworkservices")
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => return .Err("networksetup: ${std.text.trim(output.stderr)}")
+        std.sys.IoError { .. } => return .Err("cannot run networksetup")
+    }
+    let lines = out.stdout.lines()
+    for i in 0..lines.len() {
+        let l = std.text.trim(lines[i])
+        if l.len() > 0 && !std.text.starts_with(l, "*") && !std.text.starts_with(l, "An asterisk") {
+            return .Ok(l.clone())
+        }
+    }
+    .Err("no enabled network service found")
+}
+
+fn macos_set(enable: bool, port: u64) -> std.Result<str, str> needs { std.sys.Process } {
+    let svc = macos_service()?
+    if enable {
+        let ps = "${port}"
+        run_cmd("networksetup", ["-setwebproxy", svc.clone(), "127.0.0.1", ps.clone()])?
+        run_cmd("networksetup", ["-setsecurewebproxy", svc.clone(), "127.0.0.1", ps.clone()])?
+        run_cmd("networksetup", ["-setsocksfirewallproxy", svc.clone(), "127.0.0.1", ps.clone()])?
+        run_cmd("networksetup", ["-setproxybypassdomains", svc.clone(), "localhost", "127.0.0.1", "::1"])?
+        .Ok("system proxy on 127.0.0.1:${port} (macOS ${svc})")
+    } else {
+        run_cmd("networksetup", ["-setwebproxystate", svc.clone(), "off"])?
+        run_cmd("networksetup", ["-setsecurewebproxystate", svc.clone(), "off"])?
+        run_cmd("networksetup", ["-setsocksfirewallproxystate", svc.clone(), "off"])?
+        .Ok("system proxy off (macOS ${svc})")
+    }
+}
+
+fn windows_set(enable: bool, port: u64) -> std.Result<str, str> needs { std.sys.Process } {
+    let settings = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+    if enable {
+        let server = "127.0.0.1:${port}"
+        run_cmd("reg", ["add", settings.clone(), "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])?
+        run_cmd("reg", ["add", settings.clone(), "/v", "ProxyServer", "/t", "REG_SZ", "/d", server.clone(), "/f"])?
+        run_cmd("reg", ["add", settings.clone(), "/v", "ProxyOverride", "/t", "REG_SZ", "/d", "<local>;127.0.0.1;::1", "/f"])?
+        .Ok("system proxy on ${server} (Windows registry; best effort)")
+    } else {
+        run_cmd("reg", ["add", settings.clone(), "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"])?
+        .Ok("system proxy off (Windows registry; best effort)")
+    }
+}
+
+/// Turns the desktop system proxy on/off for 127.0.0.1:<port>. Linux tries GNOME, KDE, then the
+/// systemd user environment (used by Hyprland/sway etc.). Disabling clears the proxy it set.
+pub fn set_system_proxy(config_home_dir: str, enable: bool, port: u64) -> std.Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    match std.os.target() {
+        .Linux => {
+            let e1 = match gnome_set(enable, port) {
+                .Ok(m) => return .Ok(m)
+                .Err(e) => e
+            }
+            let e2 = match kde_tool_set("kwriteconfig6", enable, port) {
+                .Ok(m) => return .Ok(m)
+                .Err(e) => e
+            }
+            let e3 = match kde_tool_set("kwriteconfig5", enable, port) {
+                .Ok(m) => return .Ok(m)
+                .Err(e) => e
+            }
+            let e4 = match systemd_set(config_home_dir, enable, port) {
+                .Ok(m) => return .Ok(m)
+                .Err(e) => e
+            }
+            .Err("system proxy unavailable (gnome: $e1; kde6: $e2; kde5: $e3; systemd: $e4)")
+        }
+        .MacOs => macos_set(enable, port)
+        .Windows => windows_set(enable, port)
+        .Wasm => .Err("system proxy is not available on WebAssembly")
+    }
+}
+
+test "proxy environment file has upper and lower case variables" {
+    let text = proxy_env_file_text(18090)
+    assert std.text.contains(text, "http_proxy=http://127.0.0.1:18090")
+    assert std.text.contains(text, "HTTP_PROXY=http://127.0.0.1:18090")
+    assert std.text.contains(text, "all_proxy=socks5h://127.0.0.1:18090")
+    assert std.text.contains(text, "NO_PROXY=localhost,127.0.0.1,::1")
+}

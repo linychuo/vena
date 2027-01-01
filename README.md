@@ -1,0 +1,136 @@
+# Vena
+
+Vena 是用 [Blood](https://github.com/anomalyco/blood) 写的桌面代理客户端，通过 HTTP REST / WebSocket 控制独立进程运行的 [mihomo](https://github.com/MetaCubeX/mihomo) 内核。它不是 FlClash 的分支，也不包含 mihomo 代码。
+
+Vena 现在只提供原生桌面 GUI（Blood `pkg/ui`），不再包含 TUI。
+
+## 功能
+
+### 桌面 GUI（唯一界面）
+
+- **Dashboard**：mihomo 版本/模式/端口、连接数、累计流量、实时上下行速率与流量曲线，以及代理组和最近日志摘要
+- **Proxies**：代理组展开/收起，节点切换（`PUT /proxies/{group}`），单节点延迟测试（`GET /proxies/{name}/delay`）
+- **Connections**：实时连接列表（WebSocket `/connections`），目标、端口、网络、规则、链路、上下行流量，筛选、详情面板和断开连接（`DELETE /connections/{id}`）
+- **Logs**：实时日志（WebSocket `/logs`），级别着色、过滤和清空
+- **Profiles**：profile 列表、切换（自动重启 mihomo）、订阅刷新、外部编辑器编辑、导入订阅 URL 或本地配置文件
+- 顶栏：当前 profile、连接状态、mihomo 模式、版本、系统代理开关、TUN 开关、隐藏到托盘、退出
+- 关闭窗口（右上角 ×）会隐藏到托盘而不是退出；Vena 和 mihomo 继续在后台运行
+- 托盘菜单：显示 Vena（重新打开窗口，未运行时自动拉起）、切换系统代理、退出 Vena
+- 托盘控制走 `<home>/control` 小文件：`show`、`proxy`、`quit`、`tab N`；Vena GUI 每约 250 ms 检查一次
+
+### CLI（辅助管理）
+
+```sh
+vena [run|gui] [options]    # 启动桌面 GUI（默认）
+vena import <config.yaml|url> [--name NAME]
+vena profiles               # 列出 profile
+vena use <id>               # 切换活动 profile
+vena update [id]            # 刷新订阅（不带 id 刷新全部订阅）
+vena edit <id>              # $VISUAL/$EDITOR 编辑 + mihomo -t 校验
+vena validate <id>          # mihomo -t 校验
+vena proxy <on|off>         # 系统代理
+vena shortcuts              # 打印托盘/全局快捷键配置说明
+vena rm <id>                # 删除 profile
+```
+
+主要选项：`--home DIR`、`--mihomo PATH`、`--config PATH`、`--mixed-port PORT`、`--controller-port PORT`、`--secret SECRET`、`--geo-dir DIR`、`--auto-update MINUTES`、`--tun`。
+
+### 配置 / 订阅 / profile
+
+- 导入 Clash YAML 配置或 HTTP(S) 订阅；订阅下载使用系统 `curl`（系统 CA、重定向、gzip、30s 超时、8 MB 上限），不依赖 Blood 未审计 TLS
+- 原 profile 只读；运行时生成 `~/.vena/config.yaml`：
+  - loopback-only `external-controller`，每次随机 `secret`
+  - 固定 loopback mixed 端口，`allow-lan: false`，`bind-address: 127.0.0.1`
+  - `port/socks-port/redir-port/tproxy-port: 0`
+  - 关闭 iptables，清空 `dns.listen`；TUN 仅在 `--tun` 或 GUI TUN 开关时启用
+- 订阅刷新前保留 `<id>.yaml.bak`，并做基本 Clash YAML 校验
+- 导入/编辑成功或失败会通过桌面通知提示（Linux `notify-send`/`dunstify`，macOS `osascript`，缺失时静默）
+
+### 系统代理与 TUN（Linux）
+
+- 系统代理后端：GNOME `gsettings` → KDE `kwriteconfig6/5` → systemd 用户环境（`environment.d` + `systemctl --user set-environment`）；macOS `networksetup`、Windows 注册表为命令式 best-effort 实现（未在对应平台实测）
+- TUN：`--tun` 在运行时配置启用 mixed stack、`auto-route`、`auto-redirect`、`dns-hijack any:53`、`routing-mark: 2152`；`scripts/setup-tun.sh` 处理 `cap_net_admin` 和 `ip rule fwmark 0x868 lookup main pref 8999`，`--with-dns` 临时修改 `/etc/resolv.conf`，`--remove` 恢复系统状态
+- 退出时先 SIGTERM 让 mihomo 清理 TUN/路由，超时再强杀
+
+### 托盘与全局快捷键
+
+- `native/vena-tray.c` 使用 GTK3 + libayatana-appindicator：
+  - StatusNotifierItem 托盘菜单（Show Vena / Toggle system proxy / Quit Vena）
+  - X11 会话自动 `XGrabKey`：`Super+Shift+V` 显示窗口，`Super+Shift+P` 切换系统代理
+  - Hyprland 会话启动时 `hyprctl keyword bind` 动态注册同样快捷键，退出时 `unbind`
+  - 其他 Wayland 合成器：运行 `vena shortcuts` 按提示把绑定写入合成器配置（控制文件路径需与 `--home`/`XDG_CONFIG_HOME` 一致）
+- Vena GUI 启动后自动拉起同目录/`bin`/`/usr/bin` 下的 `vena-tray`；托盘进程用 `flock` 保证单实例
+- 安装包附带 `/etc/xdg/autostart/vena-tray.desktop`，登录时自动启动托盘
+
+## 构建与运行
+
+需要：
+
+- Blood 编译器（在 v0.0.30 上验证）
+- Clang 19+（`pkg/ui` 原生代码需要）
+- wgpu-native **v29**（Linux x86_64 release）
+- Wayland / XCB / xkbcommon / X11 / xcb-randr / FreeType / HarfBuzz / Fontconfig 开发头文件
+- mihomo v1.19.36（或较新的 1.19.x）
+- Linux 托盘助手还需要 GTK3、libayatana-appindicator、X11 开发包
+
+Blood 会拒绝包根目录之外的原生 `#include`，所以需要先做一个合并 sysroot，并把编译器 wrapper 放在 `$prefix/bin/wgpu-clang`。仓库提供了脚本：
+
+```sh
+./scripts/get-mihomo.sh          # 下载 mihomo 到 ./bin/mihomo
+./scripts/setup-linux-gui.sh     # 在带开发包的环境里生成 sysroot + wgpu-clang
+./scripts/build-tray.sh          # 编译 bin/vena-tray（GTK3 + appindicator）
+
+BLOOD_CPU=generic blood check
+BLOOD_CPU=generic BLOOD_CC="$HOME/.local/share/vena-gui-sysroot/bin/wgpu-clang" blood build -o vena
+BLOOD_CPU=generic BLOOD_CC="$HOME/.local/share/vena-gui-sysroot/bin/wgpu-clang" blood test
+```
+
+在 NixOS 上可用：
+
+```sh
+nix-shell -p clang vulkan-loader vulkan-headers mesa wayland libxkbcommon \
+  libx11 libxcb xorgproto freetype harfbuzz fontconfig pkg-config unzip \
+  --run ./scripts/setup-linux-gui.sh
+```
+
+本机已经生成的 sysroot 位于 `/tmp/opencode/tools/ui-sysroot2/`，wrapper 是 `/tmp/opencode/tools/ui-sysroot2/bin/wgpu-clang`。本机 CPU 无 AVX2，Blood 编译器需通过 QEMU + `BLOOD_CPU=generic` 构建。无硬件 Vulkan 时可用 Mesa lavapipe 验证 GUI：
+
+```sh
+VK_ICD_FILENAMES=/path/to/lvp_icd.x86_64.json VK_DRIVER_FILES=/path/to/lvp_icd.x86_64.json \
+  ./vena --mihomo ./bin/mihomo
+```
+
+首次运行：
+
+```sh
+./vena import ~/.local/share/com.follow.clash/config.yaml --name flclash
+./vena --mihomo ./bin/mihomo
+```
+
+## 打包
+
+- `scripts/package-deb.sh 0.1.0 amd64`：生成 `build/deb/vena_0.1.0_amd64.deb`，包含 `vena`、`vena-tray`、`mihomo`、图标、桌面入口、托盘自启动项和 README
+- `scripts/package-rpm.sh 0.1.0 x86_64`：用 `rpmbuild` 生成 RPM（`nix-shell -p rpm --run ...`）
+- `scripts/package-appimage.sh 0.1.0 x86_64`：打包 AppDir/AppImage（需要 `appimagetool`，会复制非 glibc 依赖库；Vulkan ICD 仍由宿主驱动提供）
+- macOS DMG / Windows 安装包与代码签名、Android/iOS 客户端：尚未实现；Blood `pkg/ui` 本身有 Android/iOS 入口，但当前仓库没有对应的构建机/SDK/签名配置
+
+## 验证记录
+
+- `blood check` 通过
+- `blood test`：全部通过（GUI/模型相关离屏测试）
+- 桌面 GUI 在 Hyprland + Wayland + Mesa lavapipe 上实测：
+  - 窗口正常打开，五个页签均渲染（Dashboard / Proxies / Connections / Logs / Profiles）
+  - Connections 页面通过本地慢速 HTTP 服务验证真实连接展示、端口、详情面板、断开按钮
+  - 托盘 SNI 注册到 waybar 的 StatusNotifierWatcher，托盘菜单可写控制文件
+  - Hyprland 下 `vena-tray` 启动注册 `Super+Shift+V/P`，退出时自动 unbind
+  - 控制文件 `show` 被 GUI 消费；`quit` 让 GUI 正常退出并自动停止 mihomo、vena-tray，清理 Hyprland 绑定
+  - 关闭窗口（`hyprctl dispatch closewindow` 模拟）后 Vena/mihomo 保持运行、窗口隐藏；`show` 可重新映射窗口
+- 打包：已实际生成 `.deb`（约 19 MB）和 `.rpm`（约 26 MB）；AppImage 脚本已提供，但本机 nixpkgs 无 `appimagetool`，未实际打包
+- 系统恢复：TUN capability / fwmark / resolv.conf 均未残留
+
+## 已知限制
+
+- Linux 桌面功能最完整；macOS/Windows 系统代理代码未在对应系统验证，托盘和安装包仅针对 Linux
+- 全局快捷键在 X11 和 Hyprland 可用；其他 Wayland 合成器需要用户按 `vena shortcuts` 配置（应用无法自行抢占全局按键）
+- YAML 编辑仍调用外部 `$VISUAL`/`$EDITOR` + `mihomo -t`，GUI 内没有内置多行编辑器
+- 构建时 GUI 的原生头文件/sysroot 配置较繁琐（见 `scripts/setup-linux-gui.sh`）

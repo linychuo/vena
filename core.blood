@@ -1,0 +1,684 @@
+namespace vena
+
+pub struct Options {
+    home: str = ""
+    mihomo: str = "mihomo"
+    mixed_port: u64 = 7890
+    controller_port: u64 = 19090
+    log_level: str = "info"
+    config: str = ""
+    secret: str = ""
+    geo_dir: str = ""
+    name: str = ""
+    auto_update: u64 = 0
+    tun: bool = false
+    positionals: Vec<str> = []
+    help: bool = false
+}
+
+pub struct Paths {
+    home: str = ""
+    config: str = ""
+    log: str = ""
+    controller: str = ""
+    profiles: str = ""
+    active: str = ""
+}
+
+fn mihomo_on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in std.text.split(path, ":") {
+        let candidate = if dir.len() > 0 { "${dir}/${name}" } else { "./${name}" }
+        let ok = try { std.sys.Fs.exists(candidate.clone())? } catch { _ => false }
+        if ok {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+fn find_mihomo_default() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match mihomo_on_path("mihomo") {
+        .Some(p) => return .Some(p)
+        .None => ()
+    }
+    let candidates = ["bin/mihomo", "./bin/mihomo", "../bin/mihomo", "/usr/bin/mihomo", "/usr/local/bin/mihomo"]
+    for c in candidates {
+        let ok = try { std.sys.Fs.exists(c)? } catch { _ => false }
+        if ok {
+            return .Some(c.clone())
+        }
+    }
+    let a0 = std.sys.Env.arg(0) ?? ""
+    if a0.len() > 0 {
+        let dir = parent_dir(a0)
+        for c in ["${dir}/mihomo", "${dir}/bin/mihomo", "${dir}/../bin/mihomo"] {
+            let ok = try { std.sys.Fs.exists(c)? } catch { _ => false }
+            if ok {
+                return .Some(c.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Command-line options and environment defaults.
+pub fn parse_options() -> Options needs { std.sys.Env, std.sys.Fs } {
+    let opts = Options {}
+    match std.sys.Env.var("MIHOMO_BIN") {
+        .Some(x) => opts.mihomo = x
+        .None => ()
+    }
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(base) => opts.home = "${base}/vena"
+        .None => {
+            let h = std.sys.Env.var("HOME") ?? "."
+            opts.home = "${h}/.vena"
+        }
+    }
+    loop (i: u64 = 0) {
+        match std.sys.Env.arg(i) {
+            .Some(arg) => match arg {
+                "--home" => {
+                    opts.home = std.sys.Env.arg(i + 1) ?? opts.home
+                    continue(i + 2)
+                }
+                "--mihomo" => {
+                    opts.mihomo = std.sys.Env.arg(i + 1) ?? opts.mihomo
+                    continue(i + 2)
+                }
+                "--mixed-port" => {
+                    opts.mixed_port = std.num.parse_u64(std.sys.Env.arg(i + 1) ?? "") ?? opts.mixed_port
+                    continue(i + 2)
+                }
+                "--controller-port" => {
+                    opts.controller_port = std.num.parse_u64(std.sys.Env.arg(i + 1) ?? "") ?? opts.controller_port
+                    continue(i + 2)
+                }
+                "--log-level" => {
+                    opts.log_level = std.sys.Env.arg(i + 1) ?? opts.log_level
+                    continue(i + 2)
+                }
+                "--config" => {
+                    opts.config = std.sys.Env.arg(i + 1) ?? opts.config
+                    continue(i + 2)
+                }
+                "--secret" => {
+                    opts.secret = std.sys.Env.arg(i + 1) ?? opts.secret
+                    continue(i + 2)
+                }
+                "--geo-dir" => {
+                    opts.geo_dir = std.sys.Env.arg(i + 1) ?? opts.geo_dir
+                    continue(i + 2)
+                }
+                "--name" => {
+                    opts.name = std.sys.Env.arg(i + 1) ?? opts.name
+                    continue(i + 2)
+                }
+                "--auto-update" => {
+                    opts.auto_update = std.num.parse_u64(std.sys.Env.arg(i + 1) ?? "") ?? opts.auto_update
+                    continue(i + 2)
+                }
+                "--tun" => {
+                    opts.tun = true
+                    continue(i + 1)
+                }
+                "--help" | "-h" => {
+                    opts.help = true
+                    continue(i + 1)
+                }
+                _ => {
+                    if !std.text.starts_with(arg, "-") {
+                        opts.positionals.push(arg)
+                    }
+                    continue(i + 1)
+                }
+            }
+            .None => break
+        }
+    }
+    if opts.mihomo == "mihomo" {
+        match find_mihomo_default() {
+            .Some(p) => opts.mihomo = p
+            .None => ()
+        }
+    }
+    opts
+}
+
+pub fn make_paths(opts: Options) -> Paths {
+    let home = opts.home.clone()
+    Paths {
+        home: home.clone(),
+        config: "${home}/config.yaml",
+        log: "${home}/mihomo.log",
+        controller: "http://127.0.0.1:${opts.controller_port}",
+        profiles: "${home}/profiles",
+        active: "${home}/active",
+    }
+}
+
+pub fn ensure_home(home: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.make_dir_all(home) catch { _ => () }
+}
+
+/// Starts mihomo in its own process group with stdout/stderr appended to the home log.
+/// Stops mihomo gracefully so TUN/route cleanup runs, then falls back to abort.
+pub fn stop_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let pid = std.sys.IoChild.pid(child)
+    let signaled = try {
+        std.sys.Process.kill(pid.to_u64(), 15)?
+        true
+    } catch {
+        _ => false
+    }
+    if signaled {
+        let done: std.Option<std.sys.Exit> = try {
+            child.wait_within(3_000_000_000u64)?
+        } catch {
+            _ => .None
+        }
+        if done is .Some {
+            let _ = try {
+                child.close_exit()?
+            } catch {
+                _ => std.sys.Exit.Unknown
+            }
+            return
+        }
+    }
+    child.abort()
+}
+
+/// Verifies /dev/net/tun exists and (for non-root) that mihomo has cap_net_admin.
+pub fn check_tun_ready(mihomo: str) -> std.Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let dev = try {
+        std.sys.Fs.exists("/dev/net/tun")?
+    } catch {
+        _ => false
+    }
+    if !dev {
+        return .Err("TUN requested but /dev/net/tun is not available")
+    }
+    let is_root = match std.os.current_euid() {
+        .Some(uid) => uid == 0u32
+        .None => false
+    }
+    if is_root {
+        return .Ok(())
+    }
+    let cmd = std.sys.command("getcap")
+    std.sys.arg(mut cmd, mihomo)
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        _ => return .Err("cannot run getcap; run scripts/setup-tun.sh with sudo to grant cap_net_admin")
+    }
+    if std.text.contains(out.stdout, "cap_net_admin") {
+        .Ok(())
+    } else {
+        .Err("mihomo lacks cap_net_admin; run scripts/setup-tun.sh with sudo")
+    }
+}
+
+pub fn start_mihomo(paths: Paths, mihomo: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(mihomo)
+    std.sys.arg(mut cmd, "-d")
+    std.sys.arg(mut cmd, paths.home.clone())
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, paths.config.clone())
+    let log_path = paths.log.clone()
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: log_path.clone(), append: true },
+        stderr: std.sys.Stream.File { path: log_path, append: true },
+        own_group: true,
+        reset_sigpipe: true,
+    })?
+}
+
+/// Best-effort desktop notification. Never blocks or fails the caller.
+pub fn notify(title: str, body: str) needs { std.sys.Process } {
+    match std.os.target() {
+        .Linux => {
+            let cmd = std.sys.command("notify-send")
+            std.sys.arg(mut cmd, "-a")
+            std.sys.arg(mut cmd, "vena")
+            std.sys.arg(mut cmd, "--")
+            std.sys.arg(mut cmd, title)
+            std.sys.arg(mut cmd, body)
+            let ok = try {
+                let _ = std.sys.Process.run(cmd)?
+                true
+            } catch {
+                _ => false
+            }
+            if !ok {
+                let cmd2 = std.sys.command("dunstify")
+                std.sys.arg(mut cmd2, "-a")
+                std.sys.arg(mut cmd2, "vena")
+                std.sys.arg(mut cmd2, title)
+                std.sys.arg(mut cmd2, body)
+                let _ = try {
+                    let _ = std.sys.Process.run(cmd2)?
+                } catch {
+                    _ => ()
+                }
+            }
+        }
+        .MacOs => {
+            let esc_title = std.text.replace(std.text.replace(title, "\\", "\\\\"), "\"", "\\\"")
+            let esc_body = std.text.replace(std.text.replace(body, "\\", "\\\\"), "\"", "\\\"")
+            let script = "display notification \"${esc_body}\" with title \"${esc_title}\""
+            let cmd = std.sys.command("osascript")
+            std.sys.arg(mut cmd, "-e")
+            std.sys.arg(mut cmd, script)
+            let _ = try {
+                let _ = std.sys.Process.run(cmd)?
+            } catch {
+                _ => ()
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Fetches a subscription URL with the system curl (system CA store, redirects, compression).
+pub fn fetch_url_curl(url: str) -> std.Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "30")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "10")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "8000000")
+    std.sys.arg(mut cmd, "--compressed")
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, "vena/0.1")
+    std.sys.arg(mut cmd, url)
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => return .Err("curl failed: ${std.text.trim(output.stderr)}")
+        std.sys.IoError { .. } => return .Err("cannot run curl (is it installed?)")
+    }
+    if out.stdout.len() == 0 {
+        return .Err("curl returned an empty response")
+    }
+    .Ok(out.stdout)
+}
+
+pub fn parse_json(text: str) -> std.Result<std.json.Value, str> {
+    let v = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON")
+    }
+    .Ok(v)
+}
+
+/// One GET against the local controller. Cleartext loopback only; no TLS is involved.
+pub fn get_body(base: str, path: str, secret: str) -> std.Result<str, str> needs { http.Client } {
+    let base_req = http.ClientRequest.get("${base}${path}")
+    let req = if secret.len() > 0 {
+        try {
+            base_req.with_bearer(secret)?
+        } catch {
+            _ => return .Err("invalid secret")
+        }
+    } else {
+        base_req
+    }.with_timeout(http.ClientTimeout { total_ms: 1500 })
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err("request failed")
+    }
+    if !resp.is_ok() {
+        return .Err("HTTP ${resp.status}")
+    }
+    let text = try {
+        resp.text()?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err("cannot read response")
+    }
+    .Ok(text)
+}
+
+/// Polls the four endpoints the GUI needs and folds them into one Snapshot.
+pub fn fetch_snapshot(base: str, secret: str) -> std.Result<Snapshot, str> needs { http.Client } {
+    let ver_text = match get_body(base, "/version", secret) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let ver = match parse_json(ver_text) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let cfg_text = match get_body(base, "/configs", secret) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let cfg = match parse_json(cfg_text) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let px_text = match get_body(base, "/proxies", secret) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let px = match parse_json(px_text) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let cn_text = match get_body(base, "/connections", secret) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let cn = match parse_json(cn_text) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(snapshot_from_json(ver, cfg, px, cn))
+}
+
+pub fn wait_ready(base: str, secret: str, tries: u64) -> std.Result<(), str> needs { http.Client, std.tasks.Tasks } {
+    let i: u64 = 0
+    while i < tries {
+        match get_body(base, "/version", secret) {
+            .Ok(t) => {
+                if t.len() > 0 {
+                    return .Ok(())
+                }
+                ()
+            }
+            .Err(_) => ()
+        }
+        let _ = std.tasks.sleep(std.time.millis(100)) catch { _ => () }
+        i += 1
+    }
+    .Err("mihomo did not answer on $base")
+}
+
+fn authed(move req: http.ClientRequest, secret: str) -> std.Result<http.ClientRequest, str> {
+    if secret.len() == 0 {
+        return .Ok(req)
+    }
+    let out = try {
+        req.with_bearer(secret)?
+    } catch {
+        _ => return .Err("invalid secret")
+    }
+    .Ok(out)
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b < 0x20u8 {
+            out.push_byte('\\')
+            out.push_byte('u')
+            out.push_byte('0')
+            out.push_byte('0')
+            out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        _ => ""
+    }
+}
+
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2u64, std.enc.Case.Upper)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        _ => ""
+    }
+}
+
+pub fn select_proxy(base: str, secret: str, group: str, node: str) -> std.Result<(), str> needs { http.Client } {
+    let body = "{\"name\":\"${json_escape(node)}\"}"
+    let req = http.ClientRequest.put("${base}/proxies/${url_encode(group)}")
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { total_ms: 2500 })
+    let req = match authed(move req, secret) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        _ => return .Err("cannot reach controller")
+    }
+    if !resp.is_ok() {
+        return .Err("HTTP ${resp.status}")
+    }
+    .Ok(())
+}
+
+pub fn delete_connection(base: str, secret: str, id: str) -> std.Result<(), str> needs { http.Client } {
+    let req = http.ClientRequest.delete("${base}/connections/${url_encode(id)}")
+        .with_timeout(http.ClientTimeout { total_ms: 2500 });
+    let req = match authed(move req, secret) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        _ => return .Err("cannot reach controller")
+    }
+    if !resp.is_ok() {
+        return .Err("HTTP ${resp.status}")
+    }
+    .Ok(())
+}
+
+pub fn delay_proxy(base: str, secret: str, name: str) -> std.Result<u64, str> needs { http.Client } {
+    let target = "http://www.gstatic.com/generate_204"
+    let url = "${base}/proxies/${url_encode(name)}/delay?url=${url_encode(target)}&timeout=5000"
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 8000 })
+    let req = match authed(move req, secret) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        _ => return .Err("delay test failed")
+    }
+    let text = try {
+        resp.text()?
+    } catch {
+        _ => ""
+    }
+    let v = match parse_json(text) {
+        .Ok(x) => x
+        .Err(_) => std.json.Value.Null
+    }
+    let delay = match v.get_view("delay") {
+        .Some(x) => x.as_u64() ?? 0u64
+        .None => 0u64
+    }
+    if !resp.is_ok() || delay == 0 {
+        return .Err("delay test failed")
+    }
+    .Ok(delay)
+}
+
+fn ws_probe(sink: std.sync.Sink<Msg>) -> bool {
+    match sink.send(Msg.WsPing) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+fn ws_emit_text(kind: u64, text: str, sink: std.sync.Sink<Msg>) {
+    let v = match parse_json(text) {
+        .Ok(x) => x
+        .Err(_) => return
+    }
+    if kind == 0 {
+        let up = ju64(v, "up")
+        let down = ju64(v, "down")
+        let _ = sink.send(Msg.Traffic { up: up, down: down })
+    } else if kind == 1 {
+        let level = jstr(v, "type")
+        let msg = jstr(v, "payload")
+        let _ = sink.send(Msg.Log(LogRow { level: level, msg: msg }))
+    } else {
+        let (rows, active, upload, download) = parse_connections(v)
+        let _ = sink.send(Msg.Connections { rows: rows, active: active, upload_total: upload, download_total: download })
+    }
+}
+
+fn ws_session(kind: u64, port: u64, secret: str, sink: std.sync.Sink<Msg>) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, http.HostLookup,
+} {
+    let path = if kind == 0 {
+        "/traffic"
+    } else if kind == 1 {
+        "/logs"
+    } else {
+        "/connections"
+    }
+    let url = if secret.len() > 0 {
+        "ws://127.0.0.1:${port}${path}?token=${secret}"
+    } else {
+        "ws://127.0.0.1:${port}${path}"
+    }
+    let cfg = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 1500,
+    }
+    let conn = try {
+        http.WsConn.connect(url, [], .None, cfg)?
+    } catch {
+        _ => return true
+    }
+    defer http.WsConn.abort(move conn)
+    loop {
+        let deadline = std.sys.Clock.now() + 60_000_000_000u64
+        let ev_opt: std.Option<http.WsEvent> = try {
+            conn.next_event(deadline)?
+        } catch {
+            _ => return true
+        }
+        match ev_opt {
+            .Some(ev) => match ev {
+                .Message(.Text(text)) => {
+                    ws_emit_text(kind, text, sink)
+                }
+                .Message(.Binary(_)) => ()
+                .Opened { .. } => ()
+                .Ping(_) => ()
+                .Pong(_) => ()
+                .Closed(_) => return true
+            }
+            .None => return true
+        }
+        if !ws_probe(sink) {
+            return false
+        }
+    }
+}
+
+pub fn live_worker(kind: u64, port: u64, secret: str, move sink: std.sync.Sink<Msg>) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, http.HostLookup,
+} {
+    defer std.sync.Sink.release(move sink)
+    loop {
+        let keep = ws_session(kind, port, secret, sink)
+        if !keep {
+            return
+        }
+        if !ws_probe(sink) {
+            return
+        }
+        let _ = std.tasks.sleep(std.time.millis(800)) catch { _ => () }
+    }
+}
+
+/// Worker task: polls mihomo every two seconds, also runs UI commands (switch node, delay test).
+pub fn worker_loop(base: str, secret: str, config_home_dir: str, mixed_port: u64, move sink: std.sync.Sink<Msg>, cmd_rx: std.sync.Channel<Command>) needs { http.Client, std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
+    defer std.sync.Sink.release(move sink)
+    loop {
+        let alive = match fetch_snapshot(base, secret) {
+            .Ok(snap) => match sink.send(Msg.Data(snap)) {
+                .Ok(()) => true
+                .Err(_) => false
+            }
+            .Err(e) => match sink.send(Msg.Failed(e)) {
+                .Ok(()) => true
+                .Err(_) => false
+            }
+        }
+        if !alive {
+            break
+        }
+        let cmd: std.Option<Command> = match cmd_rx.recv_timeout(2_000_000_000u64) {
+            .Ok(c) => .Some(c)
+            .Err(_) => .None
+        }
+        match cmd {
+            .Some(c) => match c {
+                .Select { group, node } => {
+                    let notice = match select_proxy(base, secret, group, node) {
+                        .Ok(()) => "switched ${group} -> ${node}"
+                        .Err(e) => "switch failed: $e"
+                    }
+                    let _ = sink.send(Msg.Notice(notice))
+                }
+                .Delay { name } => {
+                    let notice = match delay_proxy(base, secret, name) {
+                        .Ok(ms) => "${name}: ${ms} ms"
+                        .Err(e) => "${name}: $e"
+                    }
+                    let _ = sink.send(Msg.Notice(notice))
+                }
+                .SetSystemProxy { enable } => {
+                    let notice = match set_system_proxy(config_home_dir, enable, mixed_port) {
+                        .Ok(msg) => {
+                            let _ = sink.send(Msg.ProxyState(enable))
+                            msg
+                        }
+                        .Err(e) => "system proxy failed: $e"
+                    }
+                    let _ = sink.send(Msg.Notice(notice))
+                }
+                .Disconnect { id } => {
+                    let notice = match delete_connection(base, secret, id) {
+                        .Ok(()) => "connection closed"
+                        .Err(e) => "disconnect failed: $e"
+                    }
+                    let _ = sink.send(Msg.Notice(notice))
+                }
+            }
+            .None => {
+                if cmd_rx.is_closed() {
+                    break
+                }
+            }
+        }
+    }
+}

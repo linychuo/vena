@@ -1,0 +1,1146 @@
+namespace vena
+
+/// One user action in the desktop UI.
+pub enum GuiAction {
+    Tab(u64)
+    ToggleSystemProxy
+    ToggleTun
+    Hide
+    ExpandGroup { index: u64 }
+    PickNode { group: u64, node: u64 }
+    TestNode { name: str }
+    Disconnect { id: str }
+    SelectConnection { index: u64 }
+    ConnFilter(str)
+    LogFilter(str)
+    ClearLogs
+    ProfileSwitch(str)
+    ProfileRefresh(str)
+    ProfileEdit(str)
+    SetImportUrl(str)
+    SetImportPath(str)
+    SetImportName(str)
+    SubmitImportUrl
+    SubmitImportPath
+    Quit
+}
+
+/// Desktop UI state: the shared AppState plus screen-local fields and queued commands.
+pub struct GuiState {
+    app: AppState = AppState {}
+    tab: u64 = 0
+    conn_filter: str = ""
+    log_filter: str = ""
+    conn_selected: u64 = 0
+    group_idx: u64 = 0
+    node_idx: u64 = 0
+    expanded: bool = false
+    profile_idx: u64 = 0
+    outbox: Vec<Command> = []
+    hide_requested: bool = false
+    hidden: bool = false
+    exit_requested: bool = false
+    switch_to: str = ""
+    refresh_to: str = ""
+    edit_to: str = ""
+    import_url: str = ""
+    import_path: str = ""
+    import_name: str = ""
+    tun: bool = false
+}
+
+/// What the desktop UI asks the session loop to do after it closes.
+pub struct GuiExit {
+    open_failed: bool = false
+    switch_to: str = ""
+    refresh_to: str = ""
+    edit_to: str = ""
+    import_url: str = ""
+    import_path: str = ""
+    import_name: str = ""
+    sysproxy: bool = false
+    tun: bool = false
+    tun_changed: bool = false
+}
+
+fn clip_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = max_bytes
+    while cut > 0u64 && (s.byte(cut) & 192u8) == 128u8 {
+        cut -= 1
+    }
+    if cut == 0u64 {
+        return "…"
+    }
+    "${s[0..cut].clone()}…"
+}
+
+fn profile_idle_text(s: GuiState) -> str {
+    if s.app.status == "ok" {
+        "Online"
+    } else if s.app.status == "error" {
+        "Offline"
+    } else {
+        "Starting"
+    }
+}
+
+fn level_color(level: str, t: ui.Theme) -> ui.Color {
+    let l = ascii_lower(level)
+    if std.text.contains(l, "error") || std.text.contains(l, "fatal") || std.text.contains(l, "panic") {
+        ui.Color.from_rgb(0xfb7185u32, 1.0)
+    } else if std.text.contains(l, "warn") {
+        ui.Color.from_rgb(0xfbbf24u32, 1.0)
+    } else if std.text.contains(l, "debug") || std.text.contains(l, "trace") {
+        t.subtle
+    } else {
+        t.muted
+    }
+}
+
+fn ok_color() -> ui.Color {
+    ui.Color.from_rgb(0x34d399u32, 1.0)
+}
+
+fn warn_color() -> ui.Color {
+    ui.Color.from_rgb(0xfbbf24u32, 1.0)
+}
+
+fn danger_color() -> ui.Color {
+    ui.Color.from_rgb(0xfb7185u32, 1.0)
+}
+
+fn apply_worker_msg(mut s: GuiState, move msg: Msg) -> bool {
+    match msg {
+        .Data(snap) => {
+            s.app.snap = snap
+            s.app.status = "ok"
+            s.app.last_error = ""
+            true
+        }
+        .Failed(e) => {
+            s.app.status = "error"
+            s.app.last_error = e
+            true
+        }
+        .Notice(n) => {
+            s.app.notice = n
+            true
+        }
+        .ProxyState(on) => {
+            s.app.sysproxy = on
+            true
+        }
+        .Traffic { up, down } => {
+            s.app.live_up = up
+            s.app.live_down = down
+            s.app.traffic_history.push(down)
+            s.app.up_history.push(up)
+            if s.app.traffic_history.len() > 60 {
+                let next: Vec<u64> = []
+                for i in 1..s.app.traffic_history.len() {
+                    next.push(s.app.traffic_history[i])
+                }
+                s.app.traffic_history = next
+            }
+            if s.app.up_history.len() > 60 {
+                let next: Vec<u64> = []
+                for i in 1..s.app.up_history.len() {
+                    next.push(s.app.up_history[i])
+                }
+                s.app.up_history = next
+            }
+            true
+        }
+        .Log(row) => {
+            s.app.logs.push(row)
+            if s.app.logs.len() > 200 {
+                let next: Vec<LogRow> = []
+                for i in 1..s.app.logs.len() {
+                    next.push(s.app.logs[i].clone())
+                }
+                s.app.logs = next
+            }
+            true
+        }
+        .Connections { rows, active, upload_total, download_total } => {
+            s.app.snap.connections = rows
+            s.app.snap.active = active
+            s.app.snap.upload_total = upload_total
+            s.app.snap.download_total = download_total
+            true
+        }
+        .WsPing => false
+    }
+}
+
+fn gui_on(mut s: GuiState, move msg: GuiAction, move cmds: ui.Cmds<GuiAction>) -> ui.Cmds<GuiAction> {
+    match msg {
+        .Tab(t) => {
+            s.tab = if t > 4u64 { 0u64 } else { t }
+        }
+        .ToggleSystemProxy => {
+            let enable = !s.app.sysproxy
+            s.outbox.push(Command.SetSystemProxy { enable: enable })
+            s.app.notice = if enable { "enabling system proxy…" } else { "disabling system proxy…" }
+        }
+        .ToggleTun => {
+            s.tun = !s.tun
+            s.app.notice = if s.tun { "restarting with TUN enabled…" } else { "restarting with TUN disabled…" }
+            s.exit_requested = true
+        }
+        .Hide => {
+            s.hide_requested = true
+        }
+        .ExpandGroup { index } => {
+            if index < s.app.snap.groups.len() {
+                let g = s.app.snap.groups[index].clone()
+                if s.expanded && s.group_idx == index {
+                    s.expanded = false
+                } else {
+                    s.expanded = true
+                    s.group_idx = index
+                    s.node_idx = find_index(g.all, g.now.clone())
+                }
+            }
+        }
+        .PickNode { group, node } => {
+            if group < s.app.snap.groups.len() {
+                let g = s.app.snap.groups[group].clone()
+                if node < g.all.len() {
+                    let node_name = g.all[node].clone()
+                    s.outbox.push(Command.Select { group: g.name.clone(), node: node_name.clone() })
+                    s.group_idx = group
+                    s.node_idx = node
+                    s.app.notice = "switching ${g.name} → ${node_name}…"
+                }
+            }
+        }
+        .TestNode { name } => {
+            s.outbox.push(Command.Delay { name: name.clone() })
+            s.app.notice = "testing ${name}…"
+        }
+        .Disconnect { id } => {
+            s.outbox.push(Command.Disconnect { id: id })
+            s.app.notice = "closing connection…"
+        }
+        .SelectConnection { index } => {
+            s.conn_selected = index
+        }
+        .ConnFilter(text) => {
+            s.conn_filter = text
+            s.conn_selected = 0u64
+        }
+        .LogFilter(text) => {
+            s.log_filter = text
+        }
+        .ClearLogs => {
+            s.app.logs = []
+        }
+        .ProfileSwitch(id) => {
+            if id == s.app.profile {
+                s.app.notice = "already active: ${id}"
+            } else {
+                s.switch_to = id.clone()
+                s.app.notice = "switching to ${id}…"
+                s.exit_requested = true
+            }
+        }
+        .ProfileRefresh(id) => {
+            s.refresh_to = id.clone()
+            s.switch_to = id.clone()
+            s.app.notice = "refreshing ${id}…"
+            s.exit_requested = true
+        }
+        .ProfileEdit(id) => {
+            s.edit_to = id.clone()
+            s.app.notice = "opening editor for ${id}…"
+            s.exit_requested = true
+        }
+        .SetImportUrl(text) => {
+            s.import_url = text
+        }
+        .SetImportPath(text) => {
+            s.import_path = text
+        }
+        .SetImportName(text) => {
+            s.import_name = text
+        }
+        .SubmitImportUrl => {
+            if s.import_url.len() > 0 {
+                s.import_path = ""
+                s.exit_requested = true
+            }
+        }
+        .SubmitImportPath => {
+            if s.import_path.len() > 0 {
+                s.import_url = ""
+                s.exit_requested = true
+            }
+        }
+        .Quit => {
+            s.exit_requested = true
+        }
+    }
+    move cmds
+}
+
+fn gui_draw_topbar(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        pad: ui.Insets.xy(18.0, 0.0),
+    })
+    let brand_st = v.style(ui.Style {
+        font: ui.Font.sized(20.0, ui.FACE_BOLD),
+        color: .Some(t.text),
+    })
+    let active_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        color: .Some(t.muted),
+    })
+    let version = if s.app.snap.version.len() > 0 { s.app.snap.version.clone() } else { "mihomo" }
+    let status = profile_idle_text(s)
+    let status_ok = s.app.status == "ok"
+    let pill_bg = if status_ok { ui.Color.over_srgb(t.surface, ok_color(), 0.16) } else { ui.Color.over_srgb(t.surface, t.subtle, 0.18) }
+    let pill_ink = if status_ok { ok_color() } else { t.muted }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pill_bg),
+        radius: 999.0,
+        pad: ui.Insets.xy(11.0, 5.0),
+    })
+    let pill_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+        color: .Some(pill_ink),
+    })
+    let mode_st = v.style(ui.Style {
+        bg: .Some(t.bg),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let mode_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO),
+        color: .Some(t.muted),
+    })
+    v.row("topbar", ui.Box { h: .Fixed { pt: 58.0 }, align: .Center, gap: 12.0, style: bar_st }, |mut v| {
+        v.text("brand", "Vena", brand_st)
+        v.row("profile", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            v.text("profile_name", clip_text(s.app.profile, 42u64), active_st)
+            v.text("dot", "•", active_st)
+            v.text("mode", s.app.snap.mode, mode_txt_st)
+        })
+        v.row("status", ui.Box { style: pill_st, align: .Center }, |mut v| {
+            v.text("status_text", status, pill_txt_st)
+        })
+        v.spacer("spacer", .Fill, .Fill)
+        v.text("version", version, active_st)
+        v.row("proxy_toggle", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+            let label = if s.app.sysproxy { "System proxy: on" } else { "System proxy: off" }
+            let kind: ui.kit.ButtonKind = if s.app.sysproxy { .Primary } else { .Secondary }
+            ui.kit.button(mut v, "toggle", label, ui.kit.ButtonStyle { kind: kind, size: .Sm }, .Dark, .ToggleSystemProxy)
+        })
+        let tun_label = if s.tun { "TUN: on" } else { "TUN: off" }
+        let tun_kind: ui.kit.ButtonKind = if s.tun { .Primary } else { .Secondary }
+        ui.kit.button(mut v, "tun", tun_label, ui.kit.ButtonStyle { kind: tun_kind, size: .Sm }, .Dark, .ToggleTun)
+        ui.kit.button(mut v, "hide", "Hide", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Hide)
+        ui.kit.button(mut v, "quit", "Quit", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, .Quit)
+    })
+}
+
+fn gui_draw_sidebar(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
+    let side_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        pad: ui.Insets.all(12.0),
+    })
+    let labels = ["Dashboard", "Proxies", "Connections", "Logs", "Profiles"]
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 184.0 }, h: .Fill, gap: 6.0, style: side_st }, |mut v| {
+        let heading_st = v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+            color: .Some(t.subtle),
+            pad: ui.Insets.xy(12.0, 8.0),
+        })
+        v.text("heading", "WORKSPACE", heading_st)
+        for i in 0..labels.len() {
+            let selected = s.tab == i
+            let item_bg = if selected { ui.Color.over_srgb(t.surface, t.accent, 0.18) } else { ui.Color.clear() }
+            let item_st = v.style(ui.Style {
+                bg: .Some(item_bg),
+                radius: 8.0,
+                pad: ui.Insets.xy(12.0, 9.0),
+            })
+            let ink = if selected { t.text } else { t.muted }
+            let label_st = v.style(ui.Style {
+                font: ui.Font.sized(13.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                color: .Some(ink),
+            })
+            v.row_ix(i, ui.Box { style: item_st, align: .Center }) { mut v =>
+                v.on_click(.Tab(i))
+                v.text("label", labels[i], label_st)
+            }
+        }
+        v.spacer("spacer", .Fill, .Fill)
+        v.rect("foot_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(t.border) }) })
+        let foot_st = v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+            color: .Some(t.subtle),
+            pad: ui.Insets.xy(4.0, 8.0),
+        })
+        v.text("foot_profile", "Profile: ${clip_text(s.app.profile, 28u64)}", foot_st)
+        v.text("foot_mix", "mixed :${s.app.snap.mixed_port}", foot_st)
+    })
+}
+
+fn gui_draw_stat_card(key: str, title: str, value: str, hint: str, accent: ui.Color, mut v: ui.View<GuiAction>, t: ui.Theme) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        radius: 12.0,
+        pad: ui.Insets.all(16.0),
+        border_w: 1.0,
+        border: .Some(t.border),
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        color: .Some(t.muted),
+    })
+    let value_st = v.style(ui.Style {
+        font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD),
+        color: .Some(accent),
+    })
+    let hint_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        color: .Some(t.subtle),
+    })
+    v.col(key, ui.Box { w: .Fill, gap: 6.0, style: card_st }, |mut v| {
+        v.text("title", title, title_st)
+        v.text("value", value, value_st)
+        v.text("hint", hint, hint_st)
+    })
+}
+
+fn gui_draw_traffic_chart(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
+    let vw = v.width()
+    let chart_w: f32 = if vw > 760.0 { vw - 304.0 } else { 420.0 }
+    let chart_h: f32 = 148.0
+    let down_hist = s.app.traffic_history
+    let up_hist = s.app.up_history
+    let max_value: u64 = 1u64
+    for i in 0..down_hist.len() {
+        if down_hist[i] > max_value { max_value = down_hist[i] }
+    }
+    for i in 0..up_hist.len() {
+        if up_hist[i] > max_value { max_value = up_hist[i] }
+    }
+    let pad: f32 = 10.0
+    let plot_w: f32 = chart_w - pad * 2.0
+    let plot_h: f32 = chart_h - pad * 2.0
+    let grid_st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.over_srgb(t.bg, t.border, 0.9) }
+    let down_st = ui.canvas.StrokeStyle { width: 2.0, ink: ok_color() }
+    let up_st = ui.canvas.StrokeStyle { width: 2.0, ink: t.accent }
+    v.canvas("chart", ui.Size.new(chart_w, chart_h), |mut c, _tm| {
+        for i in 0..5u64 {
+            let y = pad + plot_h * (i.to_f32() / 4.0)
+            c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(chart_w, y), grid_st)
+        }
+        let dn = down_hist.len()
+        if dn > 1u64 {
+            for i in 1..dn {
+                let x0 = pad + plot_w * ((i - 1u64).to_f32() / (dn - 1u64).to_f32())
+                let x1 = pad + plot_w * (i.to_f32() / (dn - 1u64).to_f32())
+                let y0 = pad + plot_h - (down_hist[i - 1u64].to_f32() / max_value.to_f32()) * plot_h
+                let y1 = pad + plot_h - (down_hist[i].to_f32() / max_value.to_f32()) * plot_h
+                c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), down_st)
+            }
+        }
+        let up = up_hist.len()
+        if up > 1u64 {
+            for i in 1..up {
+                let x0 = pad + plot_w * ((i - 1u64).to_f32() / (up - 1u64).to_f32())
+                let x1 = pad + plot_w * (i.to_f32() / (up - 1u64).to_f32())
+                let y0 = pad + plot_h - (up_hist[i - 1u64].to_f32() / max_value.to_f32()) * plot_h
+                let y1 = pad + plot_h - (up_hist[i].to_f32() / max_value.to_f32()) * plot_h
+                c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), up_st)
+            }
+        }
+    })
+}
+
+fn gui_draw_dashboard(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD),
+        color: .Some(t.text),
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        color: .Some(t.muted),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        radius: 12.0,
+        pad: ui.Insets.all(16.0),
+        border_w: 1.0,
+        border: .Some(t.border),
+    })
+    let card_title_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+        color: .Some(t.muted),
+    })
+    let line_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        color: .Some(t.muted),
+    })
+    let mono_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO),
+        color: .Some(t.text),
+    })
+    let accent_txt = v.style(ui.Style {
+        font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD),
+        color: .Some(ok_color()),
+    })
+    v.scroll("dash_scroll", ui.Box { h: .Fill, w: .Fill }, |mut v| {
+    v.col("dash", ui.Box { gap: 14.0 }, |mut v| {
+        v.row("header", ui.Box { align: .Center }, |mut v| {
+            v.col("titles", ui.Box { gap: 2.0 }, |mut v| {
+                v.text("title", "Dashboard", title_st)
+                v.text("sub", "Live overview of mihomo and the active profile", sub_st)
+            })
+            v.spacer("spacer", .Fill, .Fill)
+            ui.kit.button(mut v, "open_profiles", "Manage profiles", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .Tab(4u64))
+        })
+        v.row("stats", ui.Box { gap: 12.0 }, |mut v| {
+            let status = profile_idle_text(s)
+            let hint = if s.app.status == "error" { clip_text(s.app.last_error, 40u64) } else { "mihomo ${if s.app.snap.version.len() > 0 { s.app.snap.version.clone() } else { "starting" }}" }
+            gui_draw_stat_card("stat_status", "STATUS", status, hint, if s.app.status == "ok" { ok_color() } else if s.app.status == "error" { danger_color() } else { t.muted }, mut v, t)
+            gui_draw_stat_card("stat_mode", "MODE", s.app.snap.mode, "mixed port ${s.app.snap.mixed_port}", t.accent, mut v, t)
+            gui_draw_stat_card("stat_conns", "CONNECTIONS", "${s.app.snap.active}", "upload ${fmt_bytes(s.app.snap.upload_total)} · down ${fmt_bytes(s.app.snap.download_total)}", t.text, mut v, t)
+            gui_draw_stat_card("stat_traffic", "LIVE RATE", "↓ ${fmt_bytes(s.app.live_down)}/s", "↑ ${fmt_bytes(s.app.live_up)}/s", ok_color(), mut v, t)
+        })
+        v.col("traffic_card", ui.Box { gap: 8.0, style: card_st }, |mut v| {
+            v.row("traffic_head", ui.Box { align: .Center }, |mut v| {
+                v.text("title", "Traffic", card_title_st)
+                v.spacer("spacer", .Fill, .Fill)
+                v.text("down", "↓ ${fmt_bytes(s.app.live_down)}/s", line_st)
+                v.text("gap", "   ", line_st)
+                v.text("up", "↑ ${fmt_bytes(s.app.live_up)}/s", line_st)
+            })
+            gui_draw_traffic_chart(s, mut v, t)
+            v.text("legend", "green: download · red: upload · last ${s.app.traffic_history.len()} samples", line_st)
+        })
+        v.row("lower", ui.Box { gap: 12.0 }, |mut v| {
+            v.col("groups_card", ui.Box { w: .Fill, gap: 8.0, style: card_st }, |mut v| {
+                v.row("head", ui.Box { align: .Center }, |mut v| {
+                    v.text("title", "Proxy groups", card_title_st)
+                    v.spacer("spacer", .Fill, .Fill)
+                    ui.kit.button(mut v, "all", "Open", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Tab(1u64))
+                })
+                if s.app.snap.groups.len() == 0 {
+                    v.text("empty", "No proxy groups yet. Import a profile with proxy providers.", line_st)
+                }
+                let limit: u64 = if s.app.snap.groups.len() > 6 { 6u64 } else { s.app.snap.groups.len() }
+                for i in 0..limit {
+                    let g = s.app.snap.groups[i].clone()
+                    v.row_ix(i, ui.Box { style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(8.0, 6.0), bg: .Some(t.bg) }), align: .Center }) { mut v =>
+                        v.on_click(.Tab(1u64))
+                        v.col("name", ui.Box { w: .Fill }, |mut v| {
+                            v.text("g", clip_text(g.name, 32u64), mono_st)
+                            v.text("now", "→ ${clip_text(g.now, 34u64)}", line_st)
+                        })
+                        v.text("count", "(${g.nodes})", line_st)
+                    }
+                }
+            })
+            v.col("logs_card", ui.Box { w: .Fill, gap: 8.0, style: card_st }, |mut v| {
+                v.row("head", ui.Box { align: .Center }, |mut v| {
+                    v.text("title", "Recent logs", card_title_st)
+                    v.spacer("spacer", .Fill, .Fill)
+                    ui.kit.button(mut v, "all", "Open", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Tab(3u64))
+                })
+                if s.app.logs.len() == 0 {
+                    v.text("empty", "No log lines yet. Raise mihomo log level if needed.", line_st)
+                }
+                let n = s.app.logs.len()
+                let start: u64 = if n > 6u64 { n - 6u64 } else { 0u64 }
+                for i in start..n {
+                    let l = s.app.logs[i].clone()
+                    let lvl = if l.level.len() > 0 { l.level.clone() } else { "info" }
+                    let ink = level_color(lvl, t)
+                    let st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(ink) })
+                    v.text("log_${i}", "[${lvl}] ${clip_text(l.msg, 68u64)}", st)
+                }
+            })
+        })
+    })
+    })
+}
+
+fn gui_draw_proxies(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD),
+        color: .Some(t.text),
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        color: .Some(t.muted),
+    })
+    let group_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        radius: 10.0,
+        pad: ui.Insets.all(10.0),
+        border_w: 1.0,
+        border: .Some(t.border),
+    })
+    let head_bg_st = v.style(ui.Style {
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+        bg: .Some(t.bg),
+    })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let now_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(ok_color()) })
+    let node_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.text) })
+    let node_cur_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(ok_color()) })
+    let sel_bg = ui.Color.over_srgb(t.surface, t.accent, 0.12)
+    v.col("proxies", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
+        v.row("header", ui.Box { align: .Center }, |mut v| {
+            v.col("titles", ui.Box { gap: 2.0 }, |mut v| {
+                v.text("title", "Proxies", title_st)
+                v.text("sub", "${s.app.snap.groups.len()} groups · ${s.app.snap.total_proxies} proxies", sub_st)
+            })
+        })
+        v.scroll("list", ui.Box { h: .Fill, gap: 8.0 }, |mut v| {
+            if s.app.snap.groups.len() == 0 {
+                v.text("empty", "No proxy groups. Import a profile containing proxy groups or providers.", sub_st)
+            }
+            for i in 0..s.app.snap.groups.len() {
+                let g = s.app.snap.groups[i].clone()
+                let is_open = s.expanded && s.group_idx == i
+                v.col_ix(i, ui.Box { gap: 6.0, style: group_st }, |mut v| {
+                    v.row("head", ui.Box { gap: 8.0, align: .Center, style: head_bg_st }, |mut v| {
+                        v.on_click(.ExpandGroup { index: i })
+                        let chevron = if is_open { "▾" } else { "▸" }
+                        v.text("chev", chevron, meta_st)
+                        v.text("name", clip_text(g.name, 30u64), name_st)
+                        v.text("kind", "[${g.kind}]", meta_st)
+                        v.spacer("spacer", .Fill, .Fill)
+                        v.text("now", clip_text(g.now, 30u64), now_st)
+                        v.text("count", "${g.nodes}", meta_st)
+                    })
+                    if is_open {
+                        let nsel = s.node_idx
+                        for j in 0..g.all.len() {
+                            let node = g.all[j].clone()
+                            let is_cur = node == g.now
+                            let is_sel = j == nsel
+                            let row_style = if is_sel {
+                                v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), bg: .Some(sel_bg) })
+                            } else {
+                                v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), bg: .Some(ui.Color.clear()) })
+                            }
+                            v.row_ix(j, ui.Box { gap: 8.0, align: .Center, style: row_style }, |mut v| {
+                                v.on_click(.PickNode { group: i, node: j })
+                                v.text("mark", if is_cur { "●" } else { "○" }, if is_cur { node_cur_st } else { meta_st })
+                                v.text("node_name", clip_text(node, 44u64), if is_cur { node_cur_st } else { node_st })
+                                v.spacer("spacer", .Fill, .Fill)
+                                ui.kit.button(mut v, "test", "Test", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .TestNode { name: node.clone() })
+                            })
+                        }
+                    }
+                })
+            }
+        })
+    })
+}
+
+fn gui_draw_connections(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD),
+        color: .Some(t.text),
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        color: .Some(t.muted),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        radius: 12.0,
+        pad: ui.Insets.all(12.0),
+        border_w: 1.0,
+        border: .Some(t.border),
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(t.bg),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let host_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let mono_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(t.muted) })
+    let all = s.app.snap.connections
+    let visible = conn_indices(all, s.conn_filter)
+    let sel: u64 = if s.conn_selected < visible.len() { s.conn_selected } else { 0u64 }
+    let vw = v.width()
+    let narrow = vw < 1000.0
+    v.col("connections", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
+        v.row("header", ui.Box { align: .Center }, |mut v| {
+            v.col("titles", ui.Box { gap: 2.0, w: .Hug }, |mut v| {
+                v.text("title", "Connections", title_st)
+                v.text("sub", "${visible.len()} shown · ${s.app.snap.active} active", sub_st)
+            })
+            v.spacer("spacer", .Fill, .Fill)
+            v.field("conn_filter", "Filter host, IP, rule or chain", s.conn_filter, ui.FieldSpec { w: .Fixed { pt: 330.0 } }) { move text =>
+                .ConnFilter(move text)
+            }
+        })
+        v.row("body", ui.Box { h: .Fill, gap: 12.0 }, |mut v| {
+            v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+                if visible.len() == 0 {
+                    v.text("empty", "No active connections match the filter.", sub_st)
+                }
+                for vi in 0..visible.len() {
+                    let c = all[visible[vi]].clone()
+                    let is_sel = vi == sel
+                    let st = if is_sel {
+                        v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.accent, 0.16)), radius: 8.0, pad: ui.Insets.xy(10.0, 8.0), border_w: 1.0, border: .Some(t.accent) })
+                    } else {
+                        row_st
+                    }
+                    let host_label = if c.host.len() > 0 { c.host.clone() } else { c.dest_ip.clone() }
+                    v.row_ix(vi, ui.Box { gap: 8.0, align: .Center, style: st }, |mut v| {
+                        v.on_click(.SelectConnection { index: vi })
+                        v.text("host", clip_text(host_label, 42u64), host_st)
+                        v.text("port", ":${c.port}", mono_st)
+                        if !narrow {
+                            v.text("net", c.network, meta_st)
+                        }
+                        v.spacer("spacer", .Fill, .Fill)
+                        if !narrow {
+                            v.text("rule", clip_text(c.rule_payload, 24u64), meta_st)
+                        }
+                        v.text("rate", "↑${fmt_bytes(c.upload)} ↓${fmt_bytes(c.download)}", mono_st)
+                    })
+                }
+            })
+            if visible.len() > 0 {
+                let c = all[visible[sel]].clone()
+                let host_label = if c.host.len() > 0 { c.host.clone() } else { c.dest_ip.clone() }
+                let detail_w: f32 = if narrow { 300.0 } else { 340.0 }
+                v.col("detail", ui.Box { w: .Fixed { pt: detail_w }, h: .Fill, gap: 8.0, style: card_st }, |mut v| {
+                    v.text("detail_title", "Connection details", host_st)
+                    v.text("d_host", clip_text(host_label, 44u64), mono_st)
+                    v.text("d_ip", "IP: ${c.dest_ip}", meta_st)
+                    v.text("d_port", "Port: ${c.port} · ${c.network}", meta_st)
+                    v.text("d_rule", "Rule: ${c.rule} ${c.rule_payload}", meta_st)
+                    v.text("d_chains", "Chains: ${std.text.join(c.chains, " → ")}", meta_st)
+                    v.text("d_up", "Upload: ${fmt_bytes(c.upload)}", meta_st)
+                    v.text("d_down", "Download: ${fmt_bytes(c.download)}", meta_st)
+                    v.text("d_id", "ID: ${clip_text(c.id, 30u64)}", mono_st)
+                    v.spacer("spacer", .Fill, .Fill)
+                    ui.kit.button(mut v, "close", "Close connection", ui.kit.ButtonStyle { kind: .Danger }, .Dark, .Disconnect { id: c.id.clone() })
+                })
+            }
+        })
+    })
+}
+
+fn gui_draw_logs(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD),
+        color: .Some(t.text),
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        color: .Some(t.muted),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        radius: 12.0,
+        pad: ui.Insets.all(12.0),
+        border_w: 1.0,
+        border: .Some(t.border),
+    })
+    let needle = ascii_lower(s.log_filter)
+    let shown: u64 = 0u64
+    v.col("logs", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
+        v.row("header", ui.Box { align: .Center }, |mut v| {
+            v.col("titles", ui.Box { gap: 2.0 }, |mut v| {
+                v.text("title", "Logs", title_st)
+                v.text("sub", "${s.app.logs.len()} lines", sub_st)
+            })
+            v.spacer("spacer", .Fill, .Fill)
+            v.field("log_filter", "Filter log messages", s.log_filter, ui.FieldSpec { w: .Fixed { pt: 280.0 } }) { move text =>
+                .LogFilter(move text)
+            }
+            ui.kit.button(mut v, "clear", "Clear", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ClearLogs)
+        })
+        v.scroll("list", ui.Box { h: .Fill, gap: 4.0, style: card_st }, |mut v| {
+            if s.app.logs.len() == 0 {
+                v.text("empty", "No log lines yet. Start mihomo with a higher log level.", sub_st)
+            }
+            let n = s.app.logs.len()
+            let i = n
+            let rendered = 0u64
+            while i > 0u64 && rendered < 200u64 {
+                i -= 1
+                let l = s.app.logs[i].clone()
+                let lvl = if l.level.len() > 0 { l.level.clone() } else { "info" }
+                let hay = ascii_lower("${lvl} ${l.msg}")
+                if needle.len() == 0 || std.text.contains(hay, needle) {
+                    let ink = level_color(lvl, t)
+                    let st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(ink) })
+                    v.text("line_${i}", "[${lvl}] ${l.msg}", st)
+                    rendered += 1u64
+                }
+            }
+        })
+    })
+}
+
+fn gui_draw_profiles(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD),
+        color: .Some(t.text),
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        color: .Some(t.muted),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        radius: 12.0,
+        pad: ui.Insets.all(14.0),
+        border_w: 1.0,
+        border: .Some(t.border),
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(t.bg),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(t.subtle) })
+    v.scroll("profiles", ui.Box { h: .Fill, gap: 12.0 }, |mut v| {
+        v.row("header", ui.Box { align: .Center }, |mut v| {
+            v.col("titles", ui.Box { gap: 2.0 }, |mut v| {
+                v.text("title", "Profiles", title_st)
+                v.text("sub", "${s.app.profiles.len()} configured · active: ${s.app.profile}", sub_st)
+            })
+        })
+        v.col("list", ui.Box { gap: 8.0 }, |mut v| {
+            if s.app.profiles.len() == 0 {
+                v.col("empty", ui.Box { gap: 4.0, style: card_st }, |mut v| {
+                    v.text("empty_title", "No profiles yet", name_st)
+                    v.text("empty_sub", "Import a subscription URL or a local Clash configuration below.", meta_st)
+                })
+            }
+            for i in 0..s.app.profiles.len() {
+                let p = s.app.profiles[i].clone()
+                let active = p.active || p.id == s.app.profile
+                v.col_ix(i, ui.Box { gap: 8.0, style: row_st }, |mut v| {
+                    v.row("main", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+                        v.text("mark", if active { "●" } else { "○" }, if active { name_st } else { meta_st })
+                        v.text("id", clip_text(p.id, 38u64), name_st)
+                        if active {
+                            v.text("badge", "ACTIVE", meta_st)
+                        }
+                        if p.url.len() > 0 {
+                            v.text("sub", "subscription", meta_st)
+                        }
+                        v.spacer("spacer", .Fill, .Fill)
+                        if !active {
+                            ui.kit.button(mut v, "activate", "Activate", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .ProfileSwitch(p.id.clone()))
+                        }
+                        if p.url.len() > 0 {
+                            ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ProfileRefresh(p.id.clone()))
+                        }
+                        ui.kit.button(mut v, "edit", "Edit", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ProfileEdit(p.id.clone()))
+                    })
+                    if p.url.len() > 0 {
+                        v.text("url", clip_text(p.url, 96u64), meta_st)
+                    }
+                    if p.updated.len() > 0 {
+                        v.text("updated", "updated ${p.updated}", meta_st)
+                    }
+                })
+            }
+        })
+        v.col("import", ui.Box { gap: 8.0, style: card_st }, |mut v| {
+            v.text("title", "Add profile", name_st)
+            v.text("hint", "Subscriptions are downloaded with curl and validated before use. Local files are copied into Vena's profile store.", meta_st)
+            v.row("url_row", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+                v.field("import_url", "Subscription URL", s.import_url, ui.FieldSpec { w: .Fill }) { move text =>
+                    .SetImportUrl(move text)
+                }
+                v.field("import_name", "Name (optional)", s.import_name, ui.FieldSpec { w: .Fixed { pt: 190.0 } }) { move text =>
+                    .SetImportName(move text)
+                }
+                ui.kit.button(mut v, "import_url", "Import URL", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .SubmitImportUrl)
+            })
+            v.row("path_row", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+                v.field("import_path", "Local config path (e.g. ~/Downloads/config.yaml)", s.import_path, ui.FieldSpec { w: .Fill }) { move text =>
+                    .SetImportPath(move text)
+                }
+                ui.kit.button(mut v, "import_path", "Import file", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .SubmitImportPath)
+            })
+        })
+    })
+}
+
+fn gui_draw(s: GuiState, mut v: ui.View<GuiAction>) {
+    let t = ui.Theme.dark()
+    let root_st = v.style(ui.Style { bg: .Some(t.bg) })
+    let status_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        pad: ui.Insets.xy(18.0, 5.0),
+        border_w: 1.0,
+        border: .Some(t.border),
+    })
+    let status_txt = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        color: .Some(if s.app.status == "error" { danger_color() } else { t.muted }),
+    })
+    v.col("root", ui.Box { h: .Fill, style: root_st }, |mut v| {
+        gui_draw_topbar(s, mut v, t)
+        v.row("body", ui.Box { h: .Fill, gap: 0.0 }, |mut v| {
+            gui_draw_sidebar(s, mut v, t)
+            v.col("content", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(20.0) }, |mut v| {
+                if s.tab == 0 {
+                    gui_draw_dashboard(s, mut v, t)
+                } else if s.tab == 1 {
+                    gui_draw_proxies(s, mut v, t)
+                } else if s.tab == 2 {
+                    gui_draw_connections(s, mut v, t)
+                } else if s.tab == 3 {
+                    gui_draw_logs(s, mut v, t)
+                } else {
+                    gui_draw_profiles(s, mut v, t)
+                }
+            })
+        })
+        v.row("statusbar", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 10.0, style: status_st }, |mut v| {
+            let status_line = if s.app.notice.len() > 0 {
+                s.app.notice.clone()
+            } else if s.app.last_error.len() > 0 {
+                s.app.last_error.clone()
+            } else if s.app.status == "ok" {
+                "mihomo is running · loopback controller only · ${if s.tun { "TUN enabled" } else { "system proxy ${if s.app.sysproxy { "on" } else { "off" }}" }}"
+            } else {
+                s.app.status.clone()
+            }
+            v.text("status", clip_text(status_line, 150u64), status_txt)
+            v.spacer("spacer", .Fill, .Fill)
+            v.text("hint", "Qt-free native UI · click tabs or rows · Esc/close to quit", status_txt)
+        })
+    })
+}
+
+fn find_tray_path() -> std.Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("VENA_TRAY") {
+        .Some(p) => {
+            if p.len() > 0 {
+                return .Ok(p)
+            }
+        }
+        .None => ()
+    }
+    let arg0 = std.sys.Env.arg(0) ?? ""
+    if arg0.len() > 0 {
+        let candidate = "${parent_dir(arg0)}/vena-tray"
+        let ok = try { std.sys.Fs.exists(candidate.clone())? } catch { _ => false }
+        if ok {
+            return .Ok(candidate)
+        }
+    }
+    for p in ["./bin/vena-tray", "../bin/vena-tray", "/usr/bin/vena-tray", "/usr/local/bin/vena-tray"] {
+        let ok = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if ok {
+            return .Ok(p.clone())
+        }
+    }
+    .Err("vena-tray not found")
+}
+
+fn start_tray(control_path: str, log_path: str) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let exe = match find_tray_path() {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "--control")
+    std.sys.arg(mut cmd, control_path)
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.File { path: log_path.clone(), append: true },
+            stderr: std.sys.Stream.File { path: log_path.clone(), append: true },
+            own_group: true,
+            reset_sigpipe: true,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot start vena-tray")
+    }
+    .Ok(child)
+}
+
+fn handle_control_command(cmd: str, mut app: GuiState) -> bool {
+    if cmd == "quit" {
+        app.exit_requested = true
+    } else if cmd == "proxy" {
+        let enable = !app.app.sysproxy
+        app.outbox.push(Command.SetSystemProxy { enable: enable })
+        app.app.notice = if enable { "enabling system proxy…" } else { "disabling system proxy…" }
+    }
+    false
+}
+
+/// Runs the desktop event loop until the window closes or a profile action exits the session.
+/// Worker messages are drained from `inbox`; UI actions are queued in `outbox` and sent to
+/// `cmd_sink`. The loop is manual so the session keeps ownership of its channels and returns the
+/// final UI state.
+pub fn run_gui(initial: AppState, label: str, tun: bool, control_path: str, log_path: str, inbox: std.sync.Channel<Msg>, cmd_sink: std.sync.Sink<Command>) -> GuiExit needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let sh = ui.Window.open(1180.0, 760.0, "Vena", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        return GuiExit { open_failed: true }
+    }
+    defer sh.close()
+    let _ = try { std.sys.write_text(control_path.clone(), "")?; true } catch { _ => false }
+    let tray_child = start_tray(control_path.clone(), log_path.clone())
+    defer {
+        match move tray_child {
+            .Ok(child) => stop_child(move child)
+            .Err(_) => ()
+        }
+    }
+    let scene = ui.Scene.open<GuiAction>(4096u64, 1180.0, 760.0)
+    let empty = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty)
+    let app = GuiState { app: initial.clone(), tab: 0u64, tun: tun }
+    let running = true
+    let tick: u64 = 0u64
+    while running {
+        let got = false
+        loop {
+            match inbox.try_recv() {
+                .Ok(m) => {
+                    if apply_worker_msg(mut app, move m) {
+                        got = true
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        if got {
+            scene.invalidate()
+        }
+        if app.outbox.len() > 0 {
+            for i in 0..app.outbox.len() {
+                let c = app.outbox[i].clone()
+                let _ = cmd_sink.send(c)
+            }
+            app.outbox.clear()
+        }
+        tick += 1u64
+        if tick >= 16u64 && control_path.len() > 0 {
+            tick = 0u64
+            let text = try { std.sys.Fs.read_text(control_path.clone())? } catch { _ => "" }
+            let cmd = std.text.trim(text)
+            if cmd.len() > 0 {
+                let _ = try { std.sys.write_text(control_path.clone(), "")?; true } catch { _ => false }
+                if cmd == "show" {
+                    let _ = sh.set_visible(true)
+                    app.hidden = false
+                    app.hide_requested = false
+                    scene.invalidate()
+                } else if std.text.starts_with(cmd, "tab ") {
+                    let n = std.num.parse_u64(cmd[4..]) ?? 0u64
+                    app.tab = if n > 4u64 { 0u64 } else { n }
+                    scene.invalidate()
+                } else {
+                    if handle_control_command(cmd, mut app) {
+                        running = false
+                    }
+                }
+            }
+        }
+        if app.exit_requested {
+            running = false
+            continue
+        }
+        if !app.hidden {
+            let kind = scene.step_host_with(app, mut sh, gui_draw)
+            if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+                let active = scene.wants_frame()
+                let _ = sh.present(mut scene, kind, active)
+            }
+        }
+        if scene.quit {
+            running = false
+            continue
+        }
+        let keep = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+            sh.poll_inputs_with(16u64, mut into, mut scene, mut app, ui.OutlineText {}, gui_draw, gui_on)
+        }
+        if !keep {
+            if app.exit_requested {
+                running = false
+            } else {
+                // Window close hides to tray; the session keeps running and
+                // tray "Show Vena" maps the window again.
+                let _ = sh.set_visible(false)
+                app.hidden = true
+                scene.invalidate()
+            }
+        }
+        if app.hide_requested {
+            app.hide_requested = false
+            let _ = sh.set_visible(false)
+            app.hidden = true
+            scene.invalidate()
+        }
+    }
+    GuiExit {
+        open_failed: false,
+        switch_to: app.switch_to,
+        refresh_to: app.refresh_to,
+        edit_to: app.edit_to,
+        import_url: app.import_url,
+        import_path: app.import_path,
+        import_name: app.import_name,
+        sysproxy: app.app.sysproxy,
+        tun: app.tun,
+        tun_changed: app.tun != tun,
+    }
+}
+
+test "gui dashboard renders headlessly" {
+    let state = GuiState { app: AppState { snap: sample_snapshot(), status: "ok", profile: "demo" } }
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<GuiAction>(512u64, 1180.0, 760.0)
+    let k = w.step_with(state, mut sh, ui.OutlineText {}, gui_draw)
+    assert !(k is ui.engine.FrameKind.Idle)
+}
+
+test "gui renders every tab headlessly" {
+    let profiles: Vec<ProfileEntry> = [
+        ProfileEntry { id: "demo", active: true, url: "https://example.invalid/sub", updated: "2027-01-01" },
+        ProfileEntry { id: "local", active: false, url: "", updated: "" },
+    ].to_vec()
+    let logs: Vec<LogRow> = [LogRow { level: "info", msg: "started" }, LogRow { level: "warning", msg: "test" }].to_vec()
+    let state = GuiState { app: AppState { snap: sample_snapshot(), status: "ok", profile: "demo", profiles: profiles, logs: logs } }
+    for tab in 0..5u64 {
+        state.tab = tab
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<GuiAction>(512u64, 1180.0, 760.0)
+        let k = w.step_with(state, mut sh, ui.OutlineText {}, gui_draw)
+        assert !(k is ui.engine.FrameKind.Idle)
+    }
+}
+
+test "gui action queues system proxy command" {
+    let state = GuiState { app: AppState { profile: "demo" } }
+    let cmds = ui.Cmds.new<GuiAction>()
+    let out_cmds = gui_on(mut state, .ToggleSystemProxy, move cmds)
+    assert state.outbox.len() == 1u64
+    let _ = out_cmds
+}

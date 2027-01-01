@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Vena Tray
+Comment=Status tray icon for Vena
+Exec=vena-tray
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

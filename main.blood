@@ -1,0 +1,606 @@
+namespace vena
+
+fn print_help() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vena: a Blood desktop front-end for mihomo")
+    std.sys.Stdio.eprintln("usage: vena [run|gui] [options]")
+    std.sys.Stdio.eprintln("       vena import <config.yaml|url> [--name NAME]")
+    std.sys.Stdio.eprintln("       vena profiles")
+    std.sys.Stdio.eprintln("       vena use <id>")
+    std.sys.Stdio.eprintln("       vena update [id]")
+    std.sys.Stdio.eprintln("       vena edit <id>")
+    std.sys.Stdio.eprintln("       vena validate <id>")
+    std.sys.Stdio.eprintln("       vena proxy <on|off>")
+    std.sys.Stdio.eprintln("       vena rm <id>")
+    std.sys.Stdio.eprintln("       vena shortcuts")
+    std.sys.Stdio.eprintln("options:")
+    std.sys.Stdio.eprintln("  --home DIR              data directory (default: $$XDG_CONFIG_HOME/vena or ~/.vena)")
+    std.sys.Stdio.eprintln("  --mihomo PATH           mihomo binary (default: $$MIHOMO_BIN or mihomo)")
+    std.sys.Stdio.eprintln("  --config PATH           use this Clash config for this run (patched at runtime)")
+    std.sys.Stdio.eprintln("  --mixed-port PORT       loopback mixed port in the runtime config (default: 7890)")
+    std.sys.Stdio.eprintln("  --controller-port PORT  loopback REST controller port (default: 19090)")
+    std.sys.Stdio.eprintln("  --log-level LEVEL       mihomo log level (default: info)")
+    std.sys.Stdio.eprintln("  --secret SECRET         fixed controller secret (default: generated per run)")
+    std.sys.Stdio.eprintln("  --geo-dir DIR           directory containing GeoIP/GeoSite/mmdb files")
+    std.sys.Stdio.eprintln("  --name NAME             profile name/id for 'import'")
+    std.sys.Stdio.eprintln("  --auto-update MINUTES   refresh stale subscriptions on start (0 disables, default 0)")
+    std.sys.Stdio.eprintln("  --tun                   enable TUN mode (needs /dev/net/tun and cap_net_admin)")
+    std.sys.Stdio.eprintln("  -h, --help              show this help")
+    std.sys.Stdio.eprintln("runtime config: loopback-only inbound, generated controller secret, TUN/iptables/DNS listener off")
+    std.sys.Stdio.eprintln("GUI: native Blood pkg/ui window; tray and global shortcut helper vena-tray starts automatically")
+}
+
+fn sayln(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("${s}\n") catch { _ => () }
+}
+
+fn find_index(items: Vec<str>, needle: str) -> u64 {
+    let found: u64 = 0
+    let hit = false
+    for i in 0..items.len() {
+        if !hit && items[i] == needle {
+            found = i
+            hit = true
+        }
+    }
+    found
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_upper(b) {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        _ => ""
+    }
+}
+
+fn conn_indices(rows: Vec<ConnectionRow>, filter: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let needle = ascii_lower(filter)
+    for i in 0..rows.len() {
+        let c = rows[i]
+        if needle.len() == 0 {
+            out.push(i)
+        } else {
+            let hay = "${c.id} ${c.host} ${c.dest_ip} ${c.network} ${c.rule} ${c.rule_payload} ${std.text.join(c.chains, " ")}"
+            if std.text.contains(ascii_lower(hay), needle) {
+                out.push(i)
+            }
+        }
+    }
+    out
+}
+
+struct SessionOutcome {
+    switch_to: str = ""
+    refresh: str = ""
+    edit: str = ""
+    import_url: str = ""
+    import_path: str = ""
+    import_name: str = ""
+    tun: bool = false
+    tun_changed: bool = false
+}
+
+fn run_session(opts: Options, paths: Paths, label: str) -> std.Result<SessionOutcome, str> needs {
+    http.Client,
+    http.HostLookup,
+    tls.Tls,
+    std.sys.Host,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    ui.WindowHost,
+} {
+    let using_external = opts.config.len() > 0
+    let config_home_dir = config_home()
+    if !using_external && opts.auto_update > 0 {
+        match maybe_refresh(paths, label.clone(), opts.auto_update) {
+            .Ok(true) => {
+                std.sys.Stdio.eprintln("vena: refreshed subscription '$label'")
+                notify("Vena", "Subscription updated: $label")
+            }
+            .Ok(false) => ()
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vena: subscription refresh failed: $e")
+                notify("Vena", "Subscription update failed: $label")
+            }
+        }
+    }
+    let source = if using_external {
+        opts.config.clone()
+    } else {
+        "${paths.profiles}/${label}.yaml"
+    }
+    let source_text = try {
+        std.sys.Fs.read_text(source.clone())?
+    } catch {
+        _ => return .Err("cannot read profile '$source'")
+    }
+    let secret = if opts.secret.len() > 0 {
+        opts.secret.clone()
+    } else {
+        match random_secret() {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+    }
+    let runtime_text = patch_config(source_text, opts.controller_port, secret.clone(), opts.mixed_port, opts.log_level.clone(), opts.tun)
+    try {
+        std.sys.write_text(paths.config, runtime_text)?
+    } catch {
+        _ => return .Err("cannot write runtime config ${paths.config}")
+    }
+    let geo_dir = if opts.geo_dir.len() > 0 {
+        opts.geo_dir.clone()
+    } else {
+        parent_dir(source.clone())
+    }
+    ensure_geodata(paths.home.clone(), geo_dir)
+    if opts.tun {
+        match check_tun_ready(opts.mihomo.clone()) {
+            .Ok(()) => ()
+            .Err(e) => return .Err(e)
+        }
+    }
+    let child = try {
+        start_mihomo(paths, opts.mihomo.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot start ${opts.mihomo}")
+    }
+    defer stop_child(move child)
+    let base = paths.controller.clone()
+    match wait_ready(base.clone(), secret.clone(), 80) {
+        .Ok(()) => ()
+        .Err(e) => return .Err("$e (see ${paths.log})")
+    }
+    let profiles = match list_profiles(paths) {
+        .Ok(v) => v
+        .Err(_) => std.Vec.new<ProfileEntry>()
+    }
+    let inbox = std.sync.Channel.new<Msg>(32)
+    let sink = inbox.sink()
+    let cmd_inbox = std.sync.Channel.new<Command>(16)
+    let cmd_sink = cmd_inbox.sink()
+    let state = AppState { profile: label.clone(), profiles: profiles }
+    let rc: i32 = 1
+    let switch_to = ""
+    let refresh = ""
+    let edit = ""
+    let import_url = ""
+    let import_path = ""
+    let import_name = ""
+    let sysproxy = false
+    let tun_now = opts.tun
+    let tun_changed = false
+    let gui_error = ""
+    scope {
+        let scope_tok = std.tasks.scope_token()
+        let worker = fork {
+            let task_sink = sink.share()
+            worker_loop(base, secret.clone(), config_home_dir.clone(), opts.mixed_port, move task_sink, cmd_inbox)
+        }
+        let live_traffic = fork {
+            let task_sink = sink.share()
+            live_worker(0u64, opts.controller_port, secret.clone(), move task_sink)
+        }
+        let live_logs = fork {
+            let task_sink = sink.share()
+            live_worker(1u64, opts.controller_port, secret.clone(), move task_sink)
+        }
+        let live_conns = fork {
+            let task_sink = sink.share()
+            live_worker(2u64, opts.controller_port, secret.clone(), move task_sink)
+        }
+        let control_path = "${paths.home}/control"
+        let g = run_gui(state, label.clone(), opts.tun, control_path, paths.log.clone(), inbox, cmd_sink)
+        if g.open_failed {
+            gui_error = "cannot open the Vena GUI window (check display and Vulkan driver)"
+        } else {
+            rc = 0
+            switch_to = g.switch_to
+            refresh = g.refresh_to
+            edit = g.edit_to
+            import_url = g.import_url
+            import_path = g.import_path
+            import_name = g.import_name
+            sysproxy = g.sysproxy
+            tun_now = g.tun
+            tun_changed = g.tun_changed
+        }
+        std.sync.Channel.close(inbox)
+        std.sync.Channel.close(cmd_inbox)
+        scope_tok.cancel()
+        let _ = std.tasks.Task.join(move worker)
+        let _ = std.tasks.Task.join(move live_traffic)
+        let _ = std.tasks.Task.join(move live_logs)
+        let _ = std.tasks.Task.join(move live_conns)
+    }
+    std.sync.Sink.release(move cmd_sink)
+    std.sync.Channel.release(move cmd_inbox)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move inbox)
+    if sysproxy {
+        match set_system_proxy(config_home_dir, false, opts.mixed_port) {
+            .Ok(_) => ()
+            .Err(e) => std.sys.Stdio.eprintln("vena: cannot disable system proxy: $e")
+        }
+    }
+    if gui_error.len() > 0 {
+        return .Err(gui_error)
+    }
+    if rc != 0 {
+        return .Err("Vena GUI closed unexpectedly")
+    }
+    .Ok(SessionOutcome {
+        switch_to: switch_to,
+        refresh: refresh,
+        edit: edit,
+        import_url: import_url,
+        import_path: import_path,
+        import_name: import_name,
+        tun: tun_now,
+        tun_changed: tun_changed,
+    })
+}
+
+fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
+    http.Client,
+    http.HostLookup,
+    tls.Tls,
+    std.sys.Host,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    ui.WindowHost,
+} {
+    ensure_home(opts.home.clone())
+    let paths = make_paths(opts)
+    ensure_profile_dirs(paths)
+    let using_external = opts.config.len() > 0
+    loop {
+        let label = if using_external {
+            "external"
+        } else {
+            match ensure_active_profile(paths) {
+                .Ok(id) => id
+                .Err(e) => return .Err(e)
+            }
+        }
+        let outcome = match run_session(opts, paths, label) {
+            .Ok(o) => o
+            .Err(e) => {
+                notify("Vena", "Vena stopped: $e")
+                return .Err(e)
+            }
+        }
+        if outcome.import_url.len() > 0 || outcome.import_path.len() > 0 {
+            if using_external {
+                return .Err("cannot import profiles while --config is in use")
+            }
+            let raw_path = outcome.import_path.clone()
+            let import_path = if std.text.starts_with(raw_path, "~/") {
+                let home = std.sys.Env.var("HOME") ?? ""
+                "${home}/${raw_path[2..]}"
+            } else {
+                raw_path
+            }
+            let imported = if outcome.import_url.len() > 0 {
+                import_url_profile(paths, outcome.import_url.clone(), outcome.import_name.clone())
+            } else {
+                import_profile(paths, import_path, outcome.import_name.clone())
+            }
+            match imported {
+                .Ok(id) => {
+                    std.sys.Stdio.eprintln("vena: imported profile '$id'")
+                    notify("Vena", "Profile imported: $id")
+                    let _ = write_active(paths, id) catch { _ => return .Err("cannot write ${paths.active}") }
+                    continue
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("vena: import failed: $e")
+                    notify("Vena", "Profile import failed: $e")
+                    return .Err(e)
+                }
+            }
+        }
+        if outcome.tun_changed {
+            opts.tun = outcome.tun
+            if outcome.tun {
+                match check_tun_ready(opts.mihomo.clone()) {
+                    .Ok(()) => ()
+                    .Err(e) => return .Err(e)
+                }
+            }
+            continue
+        }
+        if outcome.refresh.len() > 0 {
+            let rid = outcome.refresh.clone()
+            match update_profile(paths, rid.clone()) {
+                .Ok(n) => {
+                    std.sys.Stdio.eprintln("vena: refreshed '$rid' ($n bytes)")
+                    notify("Vena", "Subscription updated: $rid")
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("vena: refresh '$rid' failed: $e")
+                    notify("Vena", "Subscription update failed: $rid")
+                }
+            }
+        }
+        if outcome.edit.len() > 0 {
+            let eid = outcome.edit.clone()
+            match edit_profile(paths, eid.clone(), opts.mihomo.clone()) {
+                .Ok(note) => {
+                    std.sys.Stdio.eprintln("vena: $note")
+                    notify("Vena", "Profile updated: $eid")
+                    let _ = write_active(paths, eid) catch { _ => () }
+                    continue
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("vena: $e")
+                    notify("Vena", "Profile edit failed: $eid")
+                    continue
+                }
+            }
+        }
+        if outcome.switch_to.len() == 0 {
+            return .Ok(0)
+        }
+        if using_external {
+            return .Err("cannot switch profiles while --config is in use")
+        }
+        let id = outcome.switch_to.clone()
+        let _ = write_active(paths, id) catch { _ => return .Err("cannot write ${paths.active}") }
+    }
+}
+
+fn cmd_import(opts: Options) -> std.Result<u8, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if opts.positionals.len() < 2 {
+        return .Err("usage: vena import <config.yaml|url> [--name NAME]")
+    }
+    let paths = make_paths(opts)
+    let target = opts.positionals[1].clone()
+    let is_url = std.text.starts_with(target, "http://") || std.text.starts_with(target, "https://")
+    let id = if is_url {
+        match import_url_profile(paths, target, opts.name.clone()) {
+            .Ok(id) => id
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        match import_profile(paths, target, opts.name.clone()) {
+            .Ok(id) => id
+            .Err(e) => return .Err(e)
+        }
+    }
+    if is_url {
+        sayln("imported subscription '$id'")
+    } else {
+        sayln("imported profile '$id'")
+    }
+    .Ok(0)
+}
+
+fn cmd_update(opts: Options) -> std.Result<u8, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let paths = make_paths(opts)
+    if opts.positionals.len() >= 2 {
+        let id = opts.positionals[1].clone()
+        let n = match update_profile(paths, id.clone()) {
+            .Ok(n) => n
+            .Err(e) => return .Err(e)
+        }
+        sayln("updated '$id' ($n bytes)")
+        return .Ok(0)
+    }
+    let list = match list_profiles(paths) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let updated: u64 = 0
+    for i in 0..list.len() {
+        let p = list[i]
+        if p.url.len() > 0 {
+            match update_profile(paths, p.id.clone()) {
+                .Ok(n) => {
+                    updated += 1
+                    sayln("updated '${p.id}' ($n bytes)")
+                }
+                .Err(e) => sayln("failed '${p.id}': $e")
+            }
+        }
+    }
+    if updated == 0 {
+        sayln("(no subscriptions to update)")
+    }
+    .Ok(0)
+}
+
+fn cmd_profiles(opts: Options) -> std.Result<u8, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let paths = make_paths(opts)
+    let list = match list_profiles(paths) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if list.len() == 0 {
+        sayln("(no profiles; use: vena import <config.yaml>)")
+    } else {
+        for i in 0..list.len() {
+            let p = list[i]
+            let star = if p.active { "*" } else { " " }
+            let sub = if p.url.len() > 0 { "  (subscription)" } else { "" }
+            sayln("${star} ${p.id}${sub}")
+        }
+    }
+    .Ok(0)
+}
+
+fn cmd_use(opts: Options) -> std.Result<u8, str> needs { std.sys.Fs, std.sys.Stdio } {
+    if opts.positionals.len() < 2 {
+        return .Err("usage: vena use <id>")
+    }
+    let paths = make_paths(opts)
+    let id = opts.positionals[1].clone()
+    match use_profile(paths, id.clone()) {
+        .Ok(()) => ()
+        .Err(e) => return .Err(e)
+    }
+    sayln("active profile: $id")
+    .Ok(0)
+}
+
+fn cmd_edit(opts: Options) -> std.Result<u8, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if opts.positionals.len() < 2 {
+        return .Err("usage: vena edit <id>")
+    }
+    let paths = make_paths(opts)
+    let id = opts.positionals[1].clone()
+    let msg = match edit_profile(paths, id, opts.mihomo.clone()) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    sayln(msg)
+    .Ok(0)
+}
+
+fn cmd_validate(opts: Options) -> std.Result<u8, str> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if opts.positionals.len() < 2 {
+        return .Err("usage: vena validate <id>")
+    }
+    let paths = make_paths(opts)
+    let id = opts.positionals[1].clone()
+    if !valid_id(id) {
+        return .Err("invalid profile id '$id'")
+    }
+    let path = "${paths.profiles}/${id}.yaml"
+    let exists = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        _ => false
+    }
+    if !exists {
+        return .Err("profile '$id' does not exist")
+    }
+    let msg = match validate_profile(paths, path, opts.mihomo.clone()) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    sayln(msg)
+    .Ok(0)
+}
+
+fn cmd_proxy(opts: Options) -> std.Result<u8, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if opts.positionals.len() < 2 {
+        return .Err("usage: vena proxy <on|off>")
+    }
+    let arg = opts.positionals[1].clone()
+    let enable = if arg == "on" || arg == "1" || arg == "true" {
+        true
+    } else if arg == "off" || arg == "0" || arg == "false" {
+        false
+    } else {
+        return .Err("usage: vena proxy <on|off>")
+    }
+    let home = config_home()
+    let msg = match set_system_proxy(home, enable, opts.mixed_port) {
+        .Ok(m) => m
+        .Err(e) => {
+            notify("Vena", "System proxy failed: $e")
+            return .Err(e)
+        }
+    }
+    notify("Vena", msg.clone())
+    sayln(msg)
+    .Ok(0)
+}
+
+fn cmd_shortcuts(_opts: Options) -> std.Result<u8, str> needs { std.sys.Stdio } {
+    sayln("Vena global shortcut setup")
+    sayln("")
+    sayln("X11 desktop:")
+    sayln("  The vena-tray helper registers Super+Shift+V (show Vena) and")
+    sayln("  Super+Shift+P (toggle system proxy) with XGrabKey automatically.")
+    sayln("")
+    sayln("Wayland / Hyprland / Sway (apps cannot grab global keys directly):")
+    sayln("  Add these binds to your compositor configuration:")
+    sayln("")
+    sayln("  bind = SUPER SHIFT, V, exec, sh -c 'printf show > \"$$HOME/.config/vena/control\"'")
+    sayln("  bind = SUPER SHIFT, P, exec, sh -c 'printf proxy > \"$$HOME/.config/vena/control\"'")
+    sayln("")
+    sayln("  If XDG_CONFIG_HOME is set, point the file at $$XDG_CONFIG_HOME/vena/control instead.")
+    sayln("  Or pass --control <path> to vena-tray to use a custom control file.")
+    .Ok(0)
+}
+
+fn cmd_rm(opts: Options) -> std.Result<u8, str> needs { std.sys.Fs, std.sys.Stdio } {
+    if opts.positionals.len() < 2 {
+        return .Err("usage: vena rm <id>")
+    }
+    let paths = make_paths(opts)
+    let id = opts.positionals[1].clone()
+    match remove_profile(paths, id.clone()) {
+        .Ok(()) => ()
+        .Err(e) => return .Err(e)
+    }
+    sayln("removed profile '$id'")
+    .Ok(0)
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Disabled,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        ui.WindowHost,
+    } {
+        let opts = parse_options()
+        if opts.help {
+            print_help()
+            0
+        } else {
+            let cmd = if opts.positionals.len() > 0 { opts.positionals[0].clone() } else { "run" }
+            let result: std.Result<u8, str> = match cmd {
+                "run" | "gui" => run_app(mut opts)
+                "import" => cmd_import(opts)
+                "profiles" | "list" => cmd_profiles(opts)
+                "use" => cmd_use(opts)
+                "update" | "refresh" => cmd_update(opts)
+                "edit" => cmd_edit(opts)
+                "validate" | "check" => cmd_validate(opts)
+                "proxy" => cmd_proxy(opts)
+                "shortcuts" => cmd_shortcuts(opts)
+                "rm" | "remove" => cmd_rm(opts)
+                _ => .Err("unknown command '$cmd' (try --help)")
+            }
+            match result {
+                .Ok(code) => code
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("vena: $e")
+                    1
+                }
+            }
+        }
+    }
+}

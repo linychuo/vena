@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Vena
+Comment=Desktop proxy client for mihomo
+Exec=vena
+Terminal=false
+Icon=vena
+Categories=Network;Utility;
+StartupWMClass=vena

@@ -1,0 +1,356 @@
+namespace vena
+
+/// One proxy group read from mihomo's /proxies.
+pub struct ProxyGroup {
+    name: str = ""
+    kind: str = ""
+    now: str = ""
+    nodes: u64 = 0
+    all: Vec<str> = []
+}
+
+/// One live connection read from mihomo's /connections.
+pub struct ConnectionRow {
+    id: str = ""
+    host: str = ""
+    dest_ip: str = ""
+    port: u64 = 0
+    network: str = ""
+    rule: str = ""
+    rule_payload: str = ""
+    chains: Vec<str> = []
+    upload: u64 = 0
+    download: u64 = 0
+}
+
+/// Everything the GUI shows about one poll of mihomo.
+pub struct Snapshot {
+    version: str = ""
+    mode: str = ""
+    mixed_port: u64 = 0
+    allow_lan: bool = false
+    groups: Vec<ProxyGroup> = []
+    total_proxies: u64 = 0
+    connections: Vec<ConnectionRow> = []
+    active: u64 = 0
+    upload_total: u64 = 0
+    download_total: u64 = 0
+}
+
+pub struct LogRow {
+    level: str = ""
+    msg: str = ""
+}
+
+pub struct AppState {
+    snap: Snapshot = Snapshot {}
+    tab: u64 = 0
+    status: str = "starting mihomo…"
+    last_error: str = ""
+    profile: str = ""
+    group_idx: u64 = 0
+    node_idx: u64 = 0
+    expanded: bool = false
+    notice: str = ""
+    profiles: Vec<ProfileEntry> = []
+    profile_idx: u64 = 0
+    switch_profile: str = ""
+    refresh_profile: str = ""
+    edit_profile: str = ""
+    sysproxy: bool = false
+    live_up: u64 = 0
+    live_down: u64 = 0
+    logs: Vec<LogRow> = []
+    conn_idx: u64 = 0
+    conn_expanded: bool = false
+    traffic_history: Vec<u64> = []
+    up_history: Vec<u64> = []
+    conn_filter: str = ""
+    conn_filtering: bool = false
+}
+
+pub enum Msg {
+    Data(Snapshot)
+    Failed(str)
+    Notice(str)
+    ProxyState(bool)
+    Traffic { up: u64, down: u64 }
+    Log(LogRow)
+    Connections { rows: Vec<ConnectionRow>, active: u64, upload_total: u64, download_total: u64 }
+    WsPing
+}
+
+pub enum Command {
+    Select { group: str, node: str }
+    Delay { name: str }
+    SetSystemProxy { enable: bool }
+    Disconnect { id: str }
+}
+
+fn vstr(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+fn jarr_strings(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match v.get_view(key) {
+        .Some(arr) => {
+            let n = arr.len()
+            for i in 0..n {
+                match arr.at_view(i) {
+                    .Some(elem) => out.push(vstr(elem))
+                    .None => ()
+                }
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(val) => match val.as_str_view() {
+            .Some(s) => s.to_owned()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+fn ju64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(val) => match val.as_u64() {
+            .Some(n) => n
+            .None => match val.as_str_view() {
+                .Some(s) => std.num.parse_u64(s.to_owned()) ?? 0u64
+                .None => 0u64
+            }
+        }
+        .None => 0
+    }
+}
+
+fn jbool(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(val) => match val.as_bool() {
+            .Some(b) => b
+            .None => false
+        }
+        .None => false
+    }
+}
+
+/// Reads the groups (proxies that have an `all` list) and the total proxy count.
+pub fn parse_proxies(root: std.json.Value) -> (Vec<ProxyGroup>, u64) {
+    let groups: Vec<ProxyGroup> = []
+    let total: u64 = 0
+    match root.get_view("proxies") {
+        .Some(px) => match px {
+            .Object { keys, values } => {
+                let n = keys.len()
+                for i in 0..n {
+                    let item = values.get(i)
+                    let ptype = jstr(item, "type")
+                    let name = jstr(item, "name")
+                    let now = jstr(item, "now")
+                    let all_names: Vec<str> = []
+                    match item.get_view("all") {
+                        .Some(arr) => {
+                            let m = arr.len()
+                            for j in 0..m {
+                                match arr.at_view(j) {
+                                    .Some(nv) => all_names.push(vstr(nv))
+                                    .None => ()
+                                }
+                            }
+                        }
+                        .None => ()
+                    }
+                    let nodes = all_names.len()
+                    total += 1
+                    if nodes > 0 {
+                        let display = if name.len() > 0 { name } else { keys.get(i).clone() }
+                        groups.push(ProxyGroup { name: display, kind: ptype, now: now, nodes: nodes, all: all_names })
+                    }
+                }
+            }
+            _ => ()
+        }
+        .None => ()
+    }
+    (groups, total)
+}
+
+/// Reads live connections plus the lifetime upload/download totals.
+pub fn parse_connections(root: std.json.Value) -> (Vec<ConnectionRow>, u64, u64, u64) {
+    let rows: Vec<ConnectionRow> = []
+    let active: u64 = 0
+    let upload: u64 = ju64(root, "uploadTotal")
+    let download: u64 = ju64(root, "downloadTotal")
+    match root.get_view("connections") {
+        .Some(list) => {
+            if list.is_array() {
+                let n = list.len()
+                active = n
+                for i in 0..n {
+                    if rows.len() < 256 {
+                        match list.at_view(i) {
+                            .Some(c) => {
+                                let meta = match c.get_view("metadata") {
+                                    .Some(m) => m
+                                    .None => c
+                                }
+                                let host_name = jstr(meta, "host")
+                                let dest_ip = jstr(meta, "destinationIP")
+                                let display_host = if host_name.len() > 0 { host_name } else { dest_ip.clone() }
+                                rows.push(ConnectionRow {
+                                    id: jstr(c, "id"),
+                                    host: display_host,
+                                    dest_ip: dest_ip,
+                                    port: ju64(meta, "destinationPort"),
+                                    network: jstr(meta, "network"),
+                                    rule: jstr(c, "rule"),
+                                    rule_payload: jstr(c, "rulePayload"),
+                                    chains: jarr_strings(c, "chains"),
+                                    upload: ju64(c, "upload"),
+                                    download: ju64(c, "download"),
+                                })
+                            }
+                            .None => ()
+                        }
+                    }
+                }
+            }
+        }
+        .None => ()
+    }
+    (rows, active, upload, download)
+}
+
+pub fn snapshot_from_json(version: std.json.Value, configs: std.json.Value, proxies: std.json.Value, conns: std.json.Value) -> Snapshot {
+    let (groups, total) = parse_proxies(proxies)
+    let (connections, active, upload_total, download_total) = parse_connections(conns)
+    Snapshot {
+        version: jstr(version, "version"),
+        mode: jstr(configs, "mode"),
+        mixed_port: ju64(configs, "mixed-port"),
+        allow_lan: jbool(configs, "allow-lan"),
+        groups: groups,
+        total_proxies: total,
+        connections: connections,
+        active: active,
+        upload_total: upload_total,
+        download_total: download_total,
+    }
+}
+
+pub fn fmt_bytes(n: u64) -> str {
+    if n < 1024 {
+        "${n} B"
+    } else if n < 1048576 {
+        "${n / 1024} KiB"
+    } else if n < 1073741824 {
+        "${n / 1048576} MiB"
+    } else {
+        "${n / 1073741824} GiB"
+    }
+}
+
+pub fn sample_snapshot() -> Snapshot {
+    let groups: Vec<ProxyGroup> = [
+        ProxyGroup { name: "GLOBAL", kind: "Selector", now: "DIRECT", nodes: 2, all: ["DIRECT", "REJECT"].to_vec() },
+        ProxyGroup { name: "PROXY", kind: "Selector", now: "Hong Kong 01", nodes: 3, all: ["DIRECT", "Hong Kong 01", "Japan 01"].to_vec() },
+    ].to_vec()
+    let conns: Vec<ConnectionRow> = [
+        ConnectionRow { id: "conn-1", host: "example.com", dest_ip: "93.184.216.34", port: 443, network: "tcp", rule: "Match", chains: ["DIRECT"].to_vec(), upload: 120, download: 2048 },
+    ].to_vec()
+    Snapshot {
+        version: "v1.19.36",
+        mode: "rule",
+        mixed_port: 7890,
+        allow_lan: false,
+        groups: groups,
+        total_proxies: 6,
+        connections: conns,
+        active: 1,
+        upload_total: 120,
+        download_total: 2048,
+    }
+}
+
+test "parse_proxies reads groups and totals" {
+    let json = """
+    {
+      "proxies": {
+        "DIRECT": { "name": "DIRECT", "type": "Direct" },
+        "GLOBAL": { "name": "GLOBAL", "type": "Selector", "now": "DIRECT", "all": ["DIRECT", "REJECT"] },
+        "PROXY": { "name": "PROXY", "type": "Selector", "now": "HK 01", "all": ["DIRECT", "HK 01", "JP 01"] }
+      }
+    }
+    """
+    let value = std.json.Value.parse(json) ?? std.json.Value.Null
+    let (groups, total) = parse_proxies(value)
+    assert total == 3
+    assert groups.len() == 2
+    assert groups[0].name == "GLOBAL"
+    assert groups[0].now == "DIRECT"
+    assert groups[1].nodes == 3
+    assert groups[1].all.len() == 3
+    assert groups[1].all[1] == "HK 01"
+}
+
+test "parse_connections reads rows and totals" {
+    let json = """
+    {
+      "downloadTotal": 4096,
+      "uploadTotal": 512,
+      "connections": [
+        {
+          "id": "conn-1",
+          "upload": 10,
+          "download": 200,
+          "rule": "DOMAIN-SUFFIX",
+          "rulePayload": "example.com",
+          "chains": ["PROXY", "DIRECT"],
+          "metadata": { "host": "example.com", "destinationIP": "1.2.3.4", "destinationPort": 443, "network": "tcp" }
+        }
+      ]
+    }
+    """
+    let value = std.json.Value.parse(json) ?? std.json.Value.Null
+    let (rows, active, upload, download) = parse_connections(value)
+    assert active == 1
+    assert upload == 512
+    assert download == 4096
+    assert rows.len() == 1
+    assert rows[0].host == "example.com"
+    assert rows[0].dest_ip == "1.2.3.4"
+    assert rows[0].port == 443
+    assert rows[0].rule == "DOMAIN-SUFFIX"
+    assert rows[0].id == "conn-1"
+    assert rows[0].chains.len() == 2
+    assert rows[0].chains[0] == "PROXY"
+}
+
+test "parse_connections accepts mihomo string port metadata" {
+    let json = """
+    {
+      "connections": [
+        {
+          "id": "conn-2",
+          "upload": 1,
+          "download": 2,
+          "rule": "Match",
+          "chains": ["DIRECT"],
+          "metadata": { "host": "", "destinationIP": "127.0.0.1", "destinationPort": "18080", "network": "tcp" }
+        }
+      ]
+    }
+    """
+    let value = std.json.Value.parse(json) ?? std.json.Value.Null
+    let (rows, active, _, _) = parse_connections(value)
+    assert active == 1
+    assert rows.len() == 1
+    assert rows[0].port == 18080
+}

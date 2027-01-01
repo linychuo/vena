@@ -1,0 +1,6 @@
+/vena
+/bin/
+/build/
+.blood/
+.build/
+*.log

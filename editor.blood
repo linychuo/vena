@@ -1,0 +1,145 @@
+namespace vena
+
+fn default_editor() -> str {
+    match std.os.target() {
+        .Windows => "notepad"
+        .Wasm => "vi"
+        _ => "vi"
+    }
+}
+
+fn editor_command() -> str needs { std.sys.Env } {
+    std.sys.Env.var("VISUAL") ?? std.sys.Env.var("EDITOR") ?? default_editor()
+}
+
+/// Validates a Clash config with `mihomo -t`, returning the validator's output.
+pub fn validate_profile(paths: Paths, config_path: str, mihomo: str) -> std.Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(mihomo)
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "-d")
+    std.sys.arg(mut cmd, paths.home.clone())
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, config_path.clone())
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => {
+            let msg = if std.text.trim(output.stderr).len() > 0 {
+                std.text.trim(output.stderr)
+            } else {
+                std.text.trim(output.stdout)
+            }
+            return .Err("mihomo rejected the config: ${msg}")
+        }
+        std.sys.IoError { .. } => return .Err("cannot run mihomo '$mihomo'")
+    }
+    let text = std.text.trim(out.stdout)
+    if text.len() > 0 { .Ok(text) } else { .Ok("config OK") }
+}
+
+fn run_editor(program: str, args: Vec<str>) -> std.Result<std.sys.Exit, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Inherit,
+            stdout: std.sys.Stream.Inherit,
+            stderr: std.sys.Stream.Inherit,
+            own_group: false,
+            reset_sigpipe: true,
+        })?
+    } catch {
+        _ => return .Err("cannot start editor '$program'")
+    }
+    let exit = try {
+        child.wait()?
+    } catch {
+        _ => return .Err("cannot wait for editor")
+    }
+    .Ok(exit)
+}
+
+/// Edits a profile in a temporary copy, validates it with `mihomo -t`, then replaces the
+/// original only when validation passes. A failed edit is kept at `profiles/.<id>.yaml.edit`.
+pub fn edit_profile(paths: Paths, id: str, mihomo: str) -> std.Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !valid_id(id) {
+        return .Err("invalid profile id '$id'")
+    }
+    let source = "${paths.profiles}/${id}.yaml"
+    let temp = "${paths.profiles}/.${id}.yaml.edit"
+    let src_exists = try {
+        std.sys.Fs.exists(source)?
+    } catch {
+        _ => false
+    }
+    if !src_exists {
+        return .Err("profile '$id' does not exist")
+    }
+    let old_text = try {
+        std.sys.Fs.read_text(source)?
+    } catch {
+        _ => return .Err("cannot read $source")
+    }
+    let temp_exists = try {
+        std.sys.Fs.exists(temp)?
+    } catch {
+        _ => false
+    }
+    if !temp_exists {
+        try {
+            let _ = std.sys.Fs.copy_file(source, temp)?
+        } catch {
+            _ => return .Err("cannot create edit copy at $temp")
+        }
+    }
+    let editor = editor_command()
+    let argv = std.text.split_whitespace(editor)
+    if argv.len() == 0 {
+        return .Err("no editor configured (set EDITOR or VISUAL)")
+    }
+    let program = argv[0].clone()
+    let args: Vec<str> = []
+    for i in 1..argv.len() {
+        args.push(argv[i].clone())
+    }
+    args.push(temp.clone())
+    let exit = match run_editor(program, args) {
+        .Ok(e) => e
+        .Err(e) => return .Err(e)
+    }
+    let ok = match exit {
+        .Code { code } => code == 0u8
+        .Signal { .. } => false
+        .Unknown => false
+    }
+    if !ok {
+        return .Err("editor exited with an error (draft kept at $temp)")
+    }
+    let new_text = try {
+        std.sys.Fs.read_text(temp)?
+    } catch {
+        _ => return .Err("cannot read edited draft at $temp")
+    }
+    if new_text == old_text {
+        let _ = std.sys.Fs.remove(temp) catch { _ => () }
+        return .Ok("profile '$id' unchanged")
+    }
+    match validate_profile(paths, temp, mihomo) {
+        .Ok(_) => ()
+        .Err(e) => return .Err("$e: $temp (draft kept; fix it and run 'vena edit $id' again)")
+    }
+    try {
+        let _ = std.sys.Fs.write_atomic("${source}.bak", std.bytes.of_str(old_text))?
+    } catch {
+        _ => ()
+    }
+    try {
+        std.sys.Fs.write_atomic(source, std.bytes.of_str(new_text))?
+    } catch {
+        _ => return .Err("cannot replace $source; draft kept at $temp")
+    }
+    let _ = std.sys.Fs.remove(temp) catch { _ => () }
+    .Ok("profile '$id' updated and validated")
+}

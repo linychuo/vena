@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the v prefix"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="${{ inputs.version }}"
+          fi
+          echo "VERSION=$VER" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=v$VER" >> "$GITHUB_ENV"
+
+      - name: Install build dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" | sudo tee /etc/apt/sources.list.d/llvm-19.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang-19 lld-19 patchelf pkg-config unzip curl ca-certificates wget \
+            libvulkan-dev libwayland-dev libxkbcommon-dev libx11-dev \
+            libxcb1-dev libxcb-randr0-dev libfreetype6-dev libharfbuzz-dev \
+            libfontconfig1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            rpm dpkg-dev
+          sudo ln -sf /usr/bin/clang-19 /usr/local/bin/clang
+          if [ -x /usr/bin/ld.lld-19 ]; then sudo ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld; fi
+          clang --version | head -1
+
+      - name: Install Blood 0.0.30
+        run: |
+          set -eu
+          ver=0.0.30
+          host=linux-x86_64
+          dir="$HOME/.local/blood"
+          tmp=$(mktemp -d)
+          archive="blood-$ver-$host.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$ver"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          ( cd "$tmp" && grep "  $archive\$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256 )
+          mkdir -p "$HOME/.local"
+          rm -rf "$dir"
+          mkdir -m 0755 "$tmp/install"
+          tar -xzf "$tmp/$archive" -C "$tmp/install"
+          mv "$tmp/install" "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/blood" --version
+
+      - name: Build
+        run: |
+          set -eu
+          export PATH="$HOME/.local/blood:$PATH"
+          ./scripts/get-mihomo.sh
+          ./scripts/setup-linux-gui.sh /tmp/vena-sysroot
+          cp /tmp/vena-sysroot/lib/libwgpu_native.so bin/libwgpu_native.so
+          ./scripts/build-tray.sh
+          BLOOD_CPU=generic BLOOD_CC=/tmp/vena-sysroot/bin/wgpu-clang blood build -o vena
+
+      - name: Package
+        run: |
+          set -eu
+          ./scripts/package-tarball.sh "$VERSION" x86_64
+          ./scripts/package-deb.sh "$VERSION" amd64
+          ./scripts/package-rpm.sh "$VERSION" x86_64
+          mkdir -p dist
+          cp build/vena-${VERSION}-linux-x86_64.tar.gz dist/
+          cp build/deb/*.deb dist/
+          find build/rpm -name '*.rpm' -exec cp {} dist/ \;
+          ( cd dist && sha256sum * > SHA256SUMS.txt )
+          ls -lh dist
+
+      - name: Upload release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Vena ${{ env.VERSION }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            dist/*
