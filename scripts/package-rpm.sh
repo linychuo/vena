@@ -45,6 +45,7 @@ spec="$TOP/SPECS/vena.spec"
     echo "mkdir -p %{buildroot}/usr/share/applications"
     echo "mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps"
     echo "mkdir -p %{buildroot}/usr/share/doc/vena"
+    echo "mkdir -p %{buildroot}/usr/share/vena"
     echo "cp '$ROOT/vena' %{buildroot}/usr/bin/vena"
     echo "cp '$ROOT/bin/mihomo' %{buildroot}/usr/bin/mihomo"
     if [ -x "$ROOT/bin/vena-tray" ]; then
@@ -57,6 +58,8 @@ spec="$TOP/SPECS/vena.spec"
     fi
     echo "cp '$ROOT/assets/vena.svg' %{buildroot}/usr/share/icons/hicolor/scalable/apps/vena.svg"
     echo "cp '$ROOT/assets/vena.desktop' %{buildroot}/usr/share/applications/vena.desktop"
+    echo "cp '$ROOT/scripts/setup-tun.sh' %{buildroot}/usr/share/vena/setup-tun.sh"
+    echo "chmod 0755 %{buildroot}/usr/share/vena/setup-tun.sh"
     echo "cp '$ROOT/README.md' %{buildroot}/usr/share/doc/vena/README.md"
     echo
     echo "%files"
@@ -70,6 +73,7 @@ spec="$TOP/SPECS/vena.spec"
     fi
     echo "/usr/share/applications/vena.desktop"
     echo "/usr/share/icons/hicolor/scalable/apps/vena.svg"
+    echo "/usr/share/vena/setup-tun.sh"
     echo "/usr/share/doc/vena/README.md"
 } > "$spec"
 

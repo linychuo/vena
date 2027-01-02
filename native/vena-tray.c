@@ -8,6 +8,7 @@
  * Commands: "show", "proxy", "quit".
  */
 #include <gtk/gtk.h>
+#include <gio/gio.h>
 #include <glib-unix.h>
 #include <libayatana-appindicator/app-indicator.h>
 #include <X11/Xlib.h>
@@ -32,6 +33,7 @@ static Display *xdpy = NULL;
 static Window xroot = 0;
 static char *hyprctl_path = NULL;
 static gboolean hypr_binds_installed = FALSE;
+static char *portal_session = NULL;
 
 static void send_command(const char *cmd) {
     if (!control_path[0]) return;
@@ -67,11 +69,15 @@ static gboolean check_show_unclaimed(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+static void send_show_command(void) {
+    send_command("show");
+    g_timeout_add(900, check_show_unclaimed, NULL);
+}
+
 static void on_show(GtkMenuItem *item, gpointer data) {
     (void)item;
     (void)data;
-    send_command("show");
-    g_timeout_add(900, check_show_unclaimed, NULL);
+    send_show_command();
 }
 
 static void on_proxy(GtkMenuItem *item, gpointer data) {
@@ -176,6 +182,213 @@ static gboolean check_tray_quit(gpointer data) {
         return G_SOURCE_REMOVE;
     }
     return G_SOURCE_CONTINUE;
+}
+
+typedef struct {
+    GMainLoop *loop;
+    gboolean done;
+    gboolean timed_out;
+    guint32 response;
+    GVariant *results;
+} PortalResponseWait;
+
+static char *portal_token_new(void) {
+    static unsigned int counter = 0;
+    counter++;
+    return g_strdup_printf("vena_%d_%u", (int)getpid(), counter);
+}
+
+static char *portal_sender_id(GDBusConnection *conn) {
+    const char *unique = g_dbus_connection_get_unique_name(conn);
+    if (!unique) return g_strdup("unknown");
+    const char *p = unique;
+    if (*p == ':') p++;
+    GString *s = g_string_new(NULL);
+    for (; *p; p++) {
+        if (g_ascii_isalnum(*p)) g_string_append_c(s, *p);
+        else g_string_append_c(s, '_');
+    }
+    return g_string_free(s, FALSE);
+}
+
+static gboolean portal_response_timeout(gpointer data) {
+    PortalResponseWait *wait = data;
+    if (!wait->done) {
+        wait->done = TRUE;
+        wait->timed_out = TRUE;
+        wait->response = 2;
+    }
+    if (wait->loop) g_main_loop_quit(wait->loop);
+    return G_SOURCE_REMOVE;
+}
+
+static void portal_response_signal(GDBusConnection *conn, const gchar *sender_name,
+    const gchar *object_path, const gchar *interface_name, const gchar *signal_name,
+    GVariant *parameters, gpointer user_data) {
+    (void)conn;
+    (void)sender_name;
+    (void)object_path;
+    (void)interface_name;
+    (void)signal_name;
+    PortalResponseWait *wait = user_data;
+    if (!wait || wait->done) return;
+    if (!g_variant_is_of_type(parameters, G_VARIANT_TYPE("(ua{sv})"))) return;
+    guint32 response = 1;
+    GVariant *results = NULL;
+    g_variant_get(parameters, "(u@a{sv})", &response, &results);
+    wait->response = response;
+    if (wait->results) g_variant_unref(wait->results);
+    wait->results = results;
+    wait->done = TRUE;
+    if (wait->loop) g_main_loop_quit(wait->loop);
+}
+
+static gboolean portal_call_and_wait(GDBusConnection *conn, const char *method, GVariant *params,
+    const char *token, guint32 *response_out, GVariant **results_out) {
+    if (response_out) *response_out = 2;
+    if (results_out) *results_out = NULL;
+    char *sender = portal_sender_id(conn);
+    char *request_path = g_strdup_printf(
+        "/org/freedesktop/portal/desktop/request/%s/%s", sender, token);
+    g_free(sender);
+    PortalResponseWait wait = {0};
+    wait.loop = g_main_loop_new(NULL, FALSE);
+    wait.response = 2;
+    guint sub = g_dbus_connection_signal_subscribe(conn, NULL,
+        "org.freedesktop.portal.Request", "Response", request_path, NULL,
+        G_DBUS_SIGNAL_FLAGS_NONE, portal_response_signal, &wait, NULL);
+    GError *error = NULL;
+    GVariant *reply = g_dbus_connection_call_sync(conn,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.GlobalShortcuts",
+        method, params, G_VARIANT_TYPE("(o)"),
+        G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &error);
+    gboolean called = reply != NULL;
+    if (!reply) {
+        g_printerr("vena-tray: %s failed: %s\n", method,
+            error ? error->message : "unknown error");
+        if (error) g_error_free(error);
+    } else {
+        g_variant_unref(reply);
+        guint timeout = g_timeout_add(5000, portal_response_timeout, &wait);
+        g_main_loop_run(wait.loop);
+        if (timeout && !wait.timed_out) g_source_remove(timeout);
+    }
+    if (sub) g_dbus_connection_signal_unsubscribe(conn, sub);
+    g_main_loop_unref(wait.loop);
+    g_free(request_path);
+    if (response_out) *response_out = wait.response;
+    if (results_out) *results_out = wait.results;
+    else if (wait.results) g_variant_unref(wait.results);
+    return called && wait.response == 0;
+}
+
+static char *portal_create_session(GDBusConnection *conn) {
+    char *token = portal_token_new();
+    GVariantBuilder options;
+    g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&options, "{sv}", "handle_token", g_variant_new_string(token));
+    g_variant_builder_add(&options, "{sv}", "session_type", g_variant_new_string("desktop"));
+    guint32 response = 2;
+    GVariant *results = NULL;
+    GVariant *params = g_variant_new("(@a{sv})", g_variant_builder_end(&options));
+    gboolean ok = portal_call_and_wait(conn, "CreateSession",
+        params, token, &response, &results);
+    g_free(token);
+    char *session = NULL;
+    if (ok && results) {
+        /* The portal returns session_handle as a string for backwards compatibility. */
+        GVariant *value = g_variant_lookup_value(results, "session_handle", NULL);
+        if (value) {
+            session = g_variant_dup_string(value, NULL);
+            g_variant_unref(value);
+        }
+    }
+    if (results) g_variant_unref(results);
+    return session;
+}
+
+static gboolean portal_bind_shortcuts(GDBusConnection *conn, const char *session) {
+    char *token = portal_token_new();
+    GVariantBuilder shortcuts;
+    g_variant_builder_init(&shortcuts, G_VARIANT_TYPE("a(sa{sv})"));
+    GVariantBuilder info;
+    g_variant_builder_init(&info, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&info, "{sv}", "description", g_variant_new_string("Show Vena"));
+    g_variant_builder_add(&shortcuts, "(s@a{sv})", "show", g_variant_builder_end(&info));
+    g_variant_builder_init(&info, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&info, "{sv}", "description", g_variant_new_string("Toggle system proxy"));
+    g_variant_builder_add(&shortcuts, "(s@a{sv})", "proxy", g_variant_builder_end(&info));
+    GVariantBuilder options;
+    g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&options, "{sv}", "handle_token", g_variant_new_string(token));
+    GVariant *params = g_variant_new("(o@a(sa{sv})s@a{sv})", session,
+        g_variant_builder_end(&shortcuts), "", g_variant_builder_end(&options));
+    guint32 response = 2;
+    GVariant *results = NULL;
+    gboolean ok = portal_call_and_wait(conn, "BindShortcuts", params, token, &response, &results);
+    g_free(token);
+    if (results) g_variant_unref(results);
+    return ok;
+}
+
+static void portal_activated(GDBusConnection *conn, const gchar *sender_name,
+    const gchar *object_path, const gchar *interface_name, const gchar *signal_name,
+    GVariant *parameters, gpointer user_data) {
+    (void)conn;
+    (void)sender_name;
+    (void)object_path;
+    (void)interface_name;
+    (void)signal_name;
+    (void)user_data;
+    if (!g_variant_is_of_type(parameters, G_VARIANT_TYPE("(osta{sv})"))) return;
+    gchar *session = NULL;
+    gchar *shortcut = NULL;
+    guint64 timestamp = 0;
+    GVariant *options = NULL;
+    g_variant_get(parameters, "(ost@a{sv})", &session, &shortcut, &timestamp, &options);
+    if (options) g_variant_unref(options);
+    if (session && shortcut && (!portal_session || strcmp(session, portal_session) == 0)) {
+        if (strcmp(shortcut, "show") == 0) {
+            send_show_command();
+        } else if (strcmp(shortcut, "proxy") == 0) {
+            send_command("proxy");
+        }
+    }
+    g_free(session);
+    g_free(shortcut);
+}
+
+static void setup_portal_hotkeys(void) {
+    GError *error = NULL;
+    GDBusConnection *conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
+    if (!conn) {
+        g_printerr("vena-tray: GlobalShortcuts portal unavailable (no session bus)\n");
+        if (error) g_error_free(error);
+        return;
+    }
+    char *session = portal_create_session(conn);
+    if (!session) {
+        g_printerr("vena-tray: GlobalShortcuts portal is unavailable\n");
+        return;
+    }
+    if (!portal_bind_shortcuts(conn, session)) {
+        g_printerr("vena-tray: could not bind GlobalShortcuts portal shortcuts\n");
+        g_free(session);
+        return;
+    }
+    portal_session = session;
+    guint sub = g_dbus_connection_signal_subscribe(conn, NULL,
+        "org.freedesktop.portal.GlobalShortcuts", "Activated", session, NULL,
+        G_DBUS_SIGNAL_FLAGS_NONE, portal_activated, NULL, NULL);
+    if (!sub) {
+        g_printerr("vena-tray: could not listen for GlobalShortcuts portal activations\n");
+        g_free(portal_session);
+        portal_session = NULL;
+        return;
+    }
+    g_printerr("vena-tray: GlobalShortcuts portal hotkeys registered\n");
 }
 
 static void setup_hyprland_hotkeys(void) {
@@ -312,6 +525,13 @@ int main(int argc, char **argv) {
     app_indicator_set_label(indicator, "Vena", "Vena");
     setup_hyprland_hotkeys();
     setup_x11_hotkeys();
+    {
+        const char *session_type = getenv("XDG_SESSION_TYPE");
+        gboolean is_wayland = session_type && strcmp(session_type, "wayland") == 0;
+        if (is_wayland && !hypr_binds_installed) {
+            setup_portal_hotkeys();
+        }
+    }
 
     g_unix_signal_add(SIGTERM, on_term, NULL);
     g_unix_signal_add(SIGINT, on_term, NULL);

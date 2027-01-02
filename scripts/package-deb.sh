@@ -24,7 +24,8 @@ fi
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/applications" \
-    "$STAGE/usr/share/doc/vena" "$STAGE/usr/share/icons/hicolor/scalable/apps"
+    "$STAGE/usr/share/doc/vena" "$STAGE/usr/share/icons/hicolor/scalable/apps" \
+    "$STAGE/usr/share/vena"
 
 WGPU_LIB="${WGPU_LIB:-$ROOT/bin/libwgpu_native.so}"
 
@@ -44,6 +45,8 @@ if [ -f "$WGPU_LIB" ]; then
 fi
 cp "$ROOT/assets/vena.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/vena.svg"
 cp "$ROOT/assets/vena.desktop" "$STAGE/usr/share/applications/vena.desktop"
+cp "$ROOT/scripts/setup-tun.sh" "$STAGE/usr/share/vena/setup-tun.sh"
+chmod 0755 "$STAGE/usr/share/vena/setup-tun.sh"
 cp "$ROOT/README.md" "$STAGE/usr/share/doc/vena/README.md"
 
 cat > "$STAGE/DEBIAN/control" <<EOF

@@ -17,6 +17,13 @@ pub enum GuiAction {
     ProfileSwitch(str)
     ProfileRefresh(str)
     ProfileEdit(str)
+    EditorOpen(str)
+    EditorChange(ui.EditorChange)
+    EditorSave
+    EditorCancel
+    ProfileDelete(str)
+    ProfileDeleteCancel
+    ProfileDeleteConfirm(str)
     SetImportUrl(str)
     SetImportPath(str)
     SetImportName(str)
@@ -49,6 +56,17 @@ pub struct GuiState {
     tun: bool = false
     tun_pending: bool = false
     edit_pending: str = ""
+    editor_open_pending: str = ""
+    editor_open: bool = false
+    editor_doc: std.Option<ui.SharedDocument> = .None
+    editor_owner: std.Option<ui.authority.Owner> = .None
+    editor_profile: str = ""
+    editor_original: str = ""
+    editor_error: str = ""
+    editor_gen: u64 = 0
+    save_requested: bool = false
+    delete_pending: str = ""
+    remove_to: str = ""
     reload_to: str = ""
     restart_notice: str = ""
 }
@@ -66,6 +84,7 @@ pub struct GuiExit {
     tun: bool = false
     tun_changed: bool = false
     notice: str = ""
+    remove_to: str = ""
     reload_to: str = ""
 }
 
@@ -268,6 +287,55 @@ fn gui_on(mut s: GuiState, move msg: GuiAction, move cmds: ui.Cmds<GuiAction>) -
         .ProfileEdit(id) => {
             s.edit_pending = id.clone()
             s.app.notice = "opening editor for ${id}…"
+        }
+        .EditorOpen(id) => {
+            s.editor_open_pending = id.clone()
+            s.app.notice = "opening built-in editor for ${id}…"
+        }
+        .EditorChange(change) => {
+            s.editor_error = ""
+            let current = std.mem.take(mut s.editor_doc)
+            match move current {
+                .Some(doc) => {
+                    let _ = doc.apply_change(change)
+                    let old = std.mem.replace(mut s.editor_doc, .Some(doc))
+                    match move old {
+                        .Some(_) => ()
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        .EditorSave => {
+            s.save_requested = true
+            s.app.notice = "validating profile…"
+        }
+        .EditorCancel => {
+            s.editor_open = false
+            s.editor_doc = .None
+            s.editor_owner = .None
+            s.editor_profile = ""
+            s.editor_original = ""
+            s.editor_error = ""
+            s.save_requested = false
+            s.app.notice = "editor closed"
+        }
+        .ProfileDelete(id) => {
+            s.delete_pending = id.clone()
+            s.app.notice = "confirm delete for ${id}…"
+        }
+        .ProfileDeleteCancel => {
+            s.delete_pending = ""
+            s.app.notice = "delete cancelled"
+        }
+        .ProfileDeleteConfirm(id) => {
+            if id == s.delete_pending {
+                s.remove_to = id.clone()
+                s.delete_pending = ""
+                s.app.notice = "removing profile ${id}…"
+                s.exit_requested = true
+            }
         }
         .SetImportUrl(text) => {
             s.import_url = text
@@ -857,14 +925,24 @@ fn gui_draw_profiles(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
                             v.text("sub", "subscription", meta_st)
                         }
                         v.spacer("spacer", .Fill, .Fill)
-                        if !active {
-                            ui.kit.button(mut v, "activate", "Activate", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .ProfileSwitch(p.id.clone()))
+                        if s.delete_pending == p.id {
+                            ui.kit.button(mut v, "delete_confirm", "Confirm delete", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, .ProfileDeleteConfirm(p.id.clone()))
+                            ui.kit.button(mut v, "delete_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ProfileDeleteCancel)
+                        } else {
+                            if !active {
+                                ui.kit.button(mut v, "activate", "Activate", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .ProfileSwitch(p.id.clone()))
+                            }
+                            if p.url.len() > 0 {
+                                ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ProfileRefresh(p.id.clone()))
+                            }
+                            ui.kit.button(mut v, "edit", "Edit", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .EditorOpen(p.id.clone()))
+                            ui.kit.button(mut v, "external", "External", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ProfileEdit(p.id.clone()))
+                            ui.kit.button(mut v, "delete", "Delete", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, .ProfileDelete(p.id.clone()))
                         }
-                        if p.url.len() > 0 {
-                            ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ProfileRefresh(p.id.clone()))
-                        }
-                        ui.kit.button(mut v, "edit", "Edit", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ProfileEdit(p.id.clone()))
                     })
+                    if s.delete_pending == p.id {
+                        v.text("delete_hint", "Delete profile '${p.id}'? This cannot be undone.", meta_st)
+                    }
                     if p.url.len() > 0 {
                         v.text("url", clip_text(p.url, 96u64), meta_st)
                     }
@@ -896,6 +974,61 @@ fn gui_draw_profiles(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
     })
 }
 
+fn gui_draw_editor(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD),
+        color: .Some(t.text),
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        color: .Some(t.muted),
+    })
+    let mono_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
+        color: .Some(t.muted),
+    })
+    let err_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO),
+        color: .Some(danger_color()),
+        bg: .Some(t.surface),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    v.col("editor", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .EditorSave)
+        v.row("header", ui.Box { align: .Center }, |mut v| {
+            v.col("titles", ui.Box { gap: 2.0 }, |mut v| {
+                v.text("title", "Edit profile: ${s.editor_profile}", title_st)
+                v.text("sub", "YAML editor · Save validates with mihomo -t before replacing the profile", sub_st)
+            })
+            v.spacer("spacer", .Fill, .Fill)
+            v.text("hint", "Ctrl/Cmd+S save", mono_st)
+        })
+        if s.editor_error.len() > 0 {
+            v.text("error", clip_text(s.editor_error, 240u64), err_st)
+        }
+        if s.editor_doc is .Some(doc) {
+            if s.editor_owner is .Some(owner) {
+                let dirty = doc.text() != s.editor_original
+                v.row("meta", ui.Box { align: .Center }, |mut v| {
+                    v.text("state", if dirty { "modified · not saved" } else { "no unsaved changes" }, mono_st)
+                    v.spacer("spacer", .Fill, .Fill)
+                    v.text("lines", "${doc.line_count()} lines", mono_st)
+                })
+                v.editor("editor", "YAML", doc, owner, ui.EditorSpec { w: .Fill, h: .Fill, font: .Some(ui.Font.sized(13.0, ui.FACE_MONO)) }) { move c =>
+                    .EditorChange(move c)
+                }
+            }
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+            ui.kit.button(mut v, "save", "Save & Validate", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .EditorSave)
+            ui.kit.button(mut v, "cancel", "Close", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .EditorCancel)
+            v.spacer("spacer", .Fill, .Fill)
+            v.text("keys", "Ctrl/Cmd+Z undo · Ctrl/Cmd+Shift+Z redo", mono_st)
+        })
+    })
+}
+
 fn gui_draw(s: GuiState, mut v: ui.View<GuiAction>) {
     let t = ui.Theme.dark()
     let root_st = v.style(ui.Style { bg: .Some(t.bg) })
@@ -914,7 +1047,9 @@ fn gui_draw(s: GuiState, mut v: ui.View<GuiAction>) {
         v.row("body", ui.Box { h: .Fill, gap: 0.0 }, |mut v| {
             gui_draw_sidebar(s, mut v, t)
             v.col("content", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(20.0) }, |mut v| {
-                if s.tab == 0 {
+                if s.editor_open {
+                    gui_draw_editor(s, mut v, t)
+                } else if s.tab == 0 {
                     gui_draw_dashboard(s, mut v, t)
                 } else if s.tab == 1 {
                     gui_draw_proxies(s, mut v, t)
@@ -1016,17 +1151,20 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Pat
     let _ = try { std.sys.write_text(control_path.clone(), "")?; true } catch { _ => false }
     let tray_quit_path = "${control_path}.quit"
     let _ = try { std.sys.write_text(tray_quit_path.clone(), "")?; true } catch { _ => false }
-    let tray_child = start_tray(control_path.clone(), log_path.clone())
-    let tray_ready = true
     let tray_error = ""
-    if tray_child is .Err(e) {
-        tray_ready = false
-        tray_error = e.clone()
+    let tray_child: std.Option<std.sys.IoChild> = match start_tray(control_path.clone(), log_path.clone()) {
+        .Ok(child) => .Some(child)
+        .Err(e) => {
+            tray_error = e
+            .None
+        }
     }
+    let tray_ready = tray_child is .Some(_)
+    let tray_retry = 0u64
     defer {
         match move tray_child {
-            .Ok(child) => stop_child(move child)
-            .Err(_) => ()
+            .Some(child) => stop_child(move child)
+            .None => ()
         }
     }
     let scene = ui.Scene.open<GuiAction>(4096u64, 1180.0, 760.0)
@@ -1061,6 +1199,147 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Pat
                 let _ = cmd_sink.send(c)
             }
             app.outbox.clear()
+        }
+        if app.editor_open_pending.len() > 0 {
+            let id = app.editor_open_pending.clone()
+            app.editor_open_pending = ""
+            let path = "${paths.profiles}/${id}.yaml"
+            let text = ""
+            let read_ok = try {
+                let t = std.sys.Fs.read_text(path)?
+                text = t
+                true
+            } catch {
+                _ => false
+            }
+            if !read_ok {
+                app.app.notice = "cannot read profile '${id}'"
+                scene.invalidate()
+            }
+            if read_ok {
+                app.editor_gen += 1u64
+                let gen = app.editor_gen
+                let doc_name = "vena-edit-doc-${id}-${gen}"
+                let pane_name = "vena-edit-pane-${id}-${gen}"
+                match ui.SharedDocument.new(ui.key(doc_name), text.clone(), ui.doc.HistoryLimit {}, 2u64) {
+                    .Some(doc) => {
+                        match doc.mount(ui.key(pane_name), 1u64) {
+                            .Some(owner) => {
+                                app.editor_open = true
+                                app.editor_doc = .Some(move doc)
+                                app.editor_owner = .Some(owner)
+                                app.editor_profile = id.clone()
+                                app.editor_original = text.clone()
+                                app.editor_error = ""
+                                app.save_requested = false
+                                app.tab = 4u64
+                                app.app.notice = "editing ${id} · save validates with mihomo"
+                                scene.invalidate()
+                            }
+                            .None => {
+                                app.app.notice = "cannot open editor for ${id}"
+                                scene.invalidate()
+                            }
+                        }
+                    }
+                    .None => {
+                        app.app.notice = "cannot create editor for ${id}"
+                        scene.invalidate()
+                    }
+                }
+            }
+        }
+        if app.save_requested {
+            app.save_requested = false
+            let text = ""
+            let has_doc = false
+            if app.editor_doc is .Some(doc) {
+                text = doc.text().to_owned()
+                has_doc = true
+            }
+            if has_doc && app.editor_profile.len() > 0 {
+                let profile = app.editor_profile.clone()
+                match save_profile_text(paths, profile.clone(), mihomo.clone(), text.clone()) {
+                    .Ok(result) => {
+                        app.editor_original = text.clone()
+                        app.editor_error = ""
+                        app.app.notice = result.note.clone()
+                        if result.changed {
+                            app.restart_notice = result.note.clone()
+                            app.reload_to = profile
+                            app.exit_requested = true
+                        }
+                        scene.invalidate()
+                    }
+                    .Err(e) => {
+                        app.editor_error = e.clone()
+                        app.app.notice = "profile validation failed"
+                        scene.invalidate()
+                    }
+                }
+            }
+        }
+        if tray_ready {
+            tray_retry = 0u64
+            let current = std.mem.take(mut tray_child)
+            match move current {
+                .Some(child) => {
+                    let maybe_exit: std.Option<std.sys.Exit> = try {
+                        child.try_wait()?
+                    } catch {
+                        _ => .None
+                    }
+                    match maybe_exit {
+                        .Some(exit) => {
+                            let _ = try {
+                                child.close_exit()?
+                            } catch {
+                                _ => std.sys.Exit.Unknown
+                            }
+                            tray_ready = false
+                            tray_error = "vena-tray exited unexpectedly"
+                            tray_retry = 0u64
+                            app.app.notice = "vena-tray stopped; retrying…"
+                            if app.hidden {
+                                let _ = sh.set_visible(true)
+                                app.hidden = false
+                            }
+                            scene.invalidate()
+                        }
+                        .None => {
+                            let old = std.mem.replace(mut tray_child, .Some(child))
+                            match move old {
+                                .Some(prev) => prev.abort(),
+                                .None => ()
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    tray_ready = false
+                }
+            }
+        } else {
+            tray_retry += 1u64
+            if tray_retry >= 64u64 {
+                tray_retry = 0u64
+                match start_tray(control_path.clone(), log_path.clone()) {
+                    .Ok(child) => {
+                        let old = std.mem.replace(mut tray_child, .Some(child))
+                        match move old {
+                            .Some(prev) => prev.abort(),
+                            .None => ()
+                        }
+                        tray_ready = true
+                        tray_error = ""
+                        app.app.notice = "vena-tray started"
+                        scene.invalidate()
+                    }
+                    .Err(e) => {
+                        tray_error = e
+                    }
+                }
+            }
         }
         tick += 1u64
         if tick >= 16u64 && control_path.len() > 0 {
@@ -1239,6 +1518,7 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Pat
         tun: app.tun,
         tun_changed: app.tun != tun,
         notice: app.restart_notice,
+        remove_to: app.remove_to,
         reload_to: app.reload_to,
     }
 }
@@ -1432,6 +1712,77 @@ test "gui renders expanded proxies with node test buttons" {
     let state = GuiState { app: AppState { snap: sample_snapshot(), status: "ok", profile: "demo" }, tab: 1u64, expanded: true, group_idx: 1u64, node_idx: 2u64 }
     let sh = ui.Window.headless(.Dark)
     let w = ui.Scene.open<GuiAction>(512u64, 1180.0, 760.0)
+    let k = w.step_with(state, mut sh, ui.OutlineText {}, gui_draw)
+    assert !(k is ui.engine.FrameKind.Idle)
+}
+
+test "gui built-in editor actions open save and cancel" {
+    let state = GuiState { app: AppState { profile: "demo" } }
+    let c0 = ui.Cmds.new<GuiAction>()
+    let c1 = gui_on(mut state, .EditorOpen("demo".clone()), move c0)
+    assert state.editor_open_pending == "demo"
+    let c2 = gui_on(mut state, .EditorSave, move c1)
+    assert state.save_requested
+    state.editor_open = true
+    state.editor_profile = "demo".clone()
+    let c3 = gui_on(mut state, .EditorCancel, move c2)
+    assert !state.editor_open
+    assert state.editor_profile.len() == 0u64
+    assert !state.save_requested
+    let _ = c3
+}
+
+test "gui renders built-in editor headlessly" {
+    let .Some(doc) = ui.SharedDocument.new(ui.key("editor-test-doc"), "mixed-port: 7890\nmode: rule\n", ui.doc.HistoryLimit {}, 2u64) else {
+        assert false
+        return
+    }
+    let .Some(owner) = doc.mount(ui.key("editor-test-pane"), 1u64) else {
+        assert false
+        return
+    }
+    let state = GuiState {
+        app: AppState { snap: sample_snapshot(), status: "ok", profile: "demo" },
+        tab: 4u64,
+        editor_open: true,
+        editor_doc: .Some(doc),
+        editor_owner: .Some(owner),
+        editor_profile: "demo".clone(),
+        editor_original: "mixed-port: 7890\nmode: rule\n".clone(),
+    }
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<GuiAction>(4096u64, 1180.0, 760.0)
+    let k = w.step_with(state, mut sh, ui.OutlineText {}, gui_draw)
+    assert !(k is ui.engine.FrameKind.Idle)
+}
+
+test "gui profile delete confirmation queues removal" {
+    let state = GuiState { app: AppState { profile: "demo" } }
+    let c0 = ui.Cmds.new<GuiAction>()
+    let c1 = gui_on(mut state, .ProfileDelete("local".clone()), move c0)
+    assert state.delete_pending == "local"
+    let c2 = gui_on(mut state, .ProfileDeleteCancel, move c1)
+    assert state.delete_pending.len() == 0u64
+    let c3 = gui_on(mut state, .ProfileDelete("local".clone()), move c2)
+    let c4 = gui_on(mut state, .ProfileDeleteConfirm("other".clone()), move c3)
+    assert state.remove_to.len() == 0u64
+    let c5 = gui_on(mut state, .ProfileDeleteConfirm("local".clone()), move c4)
+    assert state.remove_to == "local"
+    assert state.exit_requested
+    let _ = c5
+}
+
+test "gui renders delete confirmation on profiles tab" {
+    let profiles: Vec<ProfileEntry> = [
+        ProfileEntry { id: "demo", active: true, url: "https://example.invalid/sub", updated: "2027-01-01" },
+    ].to_vec()
+    let state = GuiState {
+        app: AppState { snap: sample_snapshot(), status: "ok", profile: "demo", profiles: profiles },
+        tab: 4u64,
+        delete_pending: "demo".clone(),
+    }
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<GuiAction>(2048u64, 1180.0, 760.0)
     let k = w.step_with(state, mut sh, ui.OutlineText {}, gui_draw)
     assert !(k is ui.engine.FrameKind.Idle)
 }

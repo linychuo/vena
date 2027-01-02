@@ -12,6 +12,7 @@ pub struct Options {
     name: str = ""
     auto_update: u64 = 0
     tun: bool = false
+    with_dns: bool = false
     positionals: Vec<str> = []
     help: bool = false
 }
@@ -123,6 +124,10 @@ pub fn parse_options() -> Options needs { std.sys.Env, std.sys.Fs } {
                     opts.tun = true
                     continue(i + 1)
                 }
+                "--with-dns" => {
+                    opts.with_dns = true
+                    continue(i + 1)
+                }
                 "--help" | "-h" => {
                     opts.help = true
                     continue(i + 1)
@@ -160,6 +165,45 @@ pub fn make_paths(opts: Options) -> Paths {
 
 pub fn ensure_home(home: str) needs { std.sys.Fs } {
     let _ = std.sys.Fs.make_dir_all(home) catch { _ => () }
+}
+
+/// Takes a non-blocking exclusive lock for this Vena home so only one instance runs.
+pub fn acquire_instance_lock(paths: Paths) -> std.Result<std.sys.Fs.Lock, str> needs { std.sys.Fs } {
+    let locked = try {
+        std.sys.Fs.try_lock_path("${paths.home}/vena.lock", .Exclusive)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot lock ${paths.home}/vena.lock")
+    }
+    match locked {
+        .Some(lock) => .Ok(lock)
+        .None => .Err("another Vena instance is already using ${paths.home}")
+    }
+}
+
+test "instance lock rejects a second owner and releases" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("vena_instance")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let paths = make_paths(Options { home: td.path() })
+        let .Ok(first) = acquire_instance_lock(paths) else {
+            assert false
+            return
+        }
+        let second = acquire_instance_lock(paths)
+        match second {
+            .Err(_) => ()
+            .Ok(lock) => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+            }
+        }
+        std.sys.Fs.Lock.release(move first)
+        let .Ok(third) = acquire_instance_lock(paths) else {
+            assert false
+            return
+        }
+        std.sys.Fs.Lock.release(move third)
+    }
 }
 
 /// Starts mihomo in its own process group with stdout/stderr appended to the home log.
@@ -212,12 +256,12 @@ pub fn check_tun_ready(mihomo: str) -> std.Result<(), str> needs { std.sys.Fs, s
     let out = try {
         std.sys.Process.run(cmd)?
     } catch {
-        _ => return .Err("cannot run getcap; run scripts/setup-tun.sh with sudo to grant cap_net_admin")
+        _ => return .Err("cannot run getcap; run 'vena tun-setup' to grant cap_net_admin")
     }
     if std.text.contains(out.stdout, "cap_net_admin") {
         .Ok(())
     } else {
-        .Err("mihomo lacks cap_net_admin; run scripts/setup-tun.sh with sudo")
+        .Err("mihomo lacks cap_net_admin; run 'vena tun-setup'")
     }
 }
 

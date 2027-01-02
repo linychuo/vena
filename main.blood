@@ -12,6 +12,7 @@ fn print_help() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("       vena proxy <on|off>")
     std.sys.Stdio.eprintln("       vena rm <id>")
     std.sys.Stdio.eprintln("       vena shortcuts")
+    std.sys.Stdio.eprintln("       vena tun-setup [--with-dns]")
     std.sys.Stdio.eprintln("options:")
     std.sys.Stdio.eprintln("  --home DIR              data directory (default: $$XDG_CONFIG_HOME/vena or ~/.vena)")
     std.sys.Stdio.eprintln("  --mihomo PATH           mihomo binary (default: $$MIHOMO_BIN or mihomo)")
@@ -24,6 +25,7 @@ fn print_help() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --name NAME             profile name/id for 'import'")
     std.sys.Stdio.eprintln("  --auto-update MINUTES   refresh stale subscriptions on start (0 disables, default 0)")
     std.sys.Stdio.eprintln("  --tun                   enable TUN mode (needs /dev/net/tun and cap_net_admin)")
+    std.sys.Stdio.eprintln("  --with-dns              with 'vena tun-setup', also set /etc/resolv.conf to public DNS")
     std.sys.Stdio.eprintln("  -h, --help              show this help")
     std.sys.Stdio.eprintln("runtime config: loopback-only inbound, generated controller secret, TUN/iptables/DNS listener off")
     std.sys.Stdio.eprintln("GUI: native Blood pkg/ui window; tray and global shortcut helper vena-tray starts automatically")
@@ -89,6 +91,7 @@ struct SessionOutcome {
     tun: bool = false
     tun_changed: bool = false
     notice: str = ""
+    remove_to: str = ""
     reload_to: str = ""
 }
 
@@ -190,6 +193,7 @@ fn run_session(opts: Options, paths: Paths, label: str, initial_notice: str) -> 
     let tun_now = opts.tun
     let tun_changed = false
     let notice = ""
+    let remove_to = ""
     let reload_to = ""
     let gui_error = ""
     scope {
@@ -226,6 +230,7 @@ fn run_session(opts: Options, paths: Paths, label: str, initial_notice: str) -> 
             tun_now = g.tun
             tun_changed = g.tun_changed
             notice = g.notice
+            remove_to = g.remove_to
             reload_to = g.reload_to
         }
         std.sync.Channel.close(inbox)
@@ -262,6 +267,7 @@ fn run_session(opts: Options, paths: Paths, label: str, initial_notice: str) -> 
         tun: tun_now,
         tun_changed: tun_changed,
         notice: notice,
+        remove_to: remove_to,
         reload_to: reload_to,
     })
 }
@@ -289,6 +295,11 @@ fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
 } {
     ensure_home(opts.home.clone())
     let paths = make_paths(opts)
+    let instance_lock = match acquire_instance_lock(paths) {
+        .Ok(lock) => lock
+        .Err(e) => return .Err(e)
+    }
+    defer std.sys.Fs.Lock.release(move instance_lock)
     ensure_profile_dirs(paths)
     defer signal_tray_quit(paths.home.clone())
     let using_external = opts.config.len() > 0
@@ -321,6 +332,23 @@ fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
                 notify("Vena", "Vena stopped: $e")
                 return .Err(e)
             }
+        }
+        if outcome.remove_to.len() > 0 {
+            if using_external {
+                return .Err("cannot remove profiles while --config is in use")
+            }
+            let rid = outcome.remove_to.clone()
+            match remove_profile(paths, rid.clone()) {
+                .Ok(()) => {
+                    std.sys.Stdio.eprintln("vena: removed profile '$rid'")
+                    notify("Vena", "Profile removed: $rid")
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("vena: remove '$rid' failed: $e")
+                    notify("Vena", "Profile removal failed: $rid")
+                }
+            }
+            continue
         }
         if outcome.import_url.len() > 0 || outcome.import_path.len() > 0 {
             if using_external {
@@ -572,6 +600,71 @@ fn cmd_proxy(opts: Options) -> std.Result<u8, str> needs { std.sys.Env, std.sys.
     .Ok(0)
 }
 
+fn find_setup_script() -> std.Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("VENA_SETUP_TUN") {
+        .Some(p) => {
+            if p.len() > 0 {
+                return .Some(p)
+            }
+        }
+        .None => ()
+    }
+    let arg0 = std.sys.Env.arg(0) ?? ""
+    let dir = if arg0.len() > 0 { parent_dir(arg0) } else { "." }
+    for p in [
+        "${dir}/../share/vena/setup-tun.sh",
+        "${dir}/scripts/setup-tun.sh",
+        "${dir}/../scripts/setup-tun.sh",
+        "./scripts/setup-tun.sh",
+        "/usr/share/vena/setup-tun.sh",
+        "/usr/local/share/vena/setup-tun.sh",
+    ] {
+        let ok = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if ok {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+fn cmd_tun_setup(opts: Options) -> std.Result<u8, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let script = match find_setup_script() {
+        .Some(p) => p
+        .None => return .Err("setup-tun.sh not found; reinstall Vena or run scripts/setup-tun.sh from a checkout")
+    }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, script.clone())
+    if opts.with_dns {
+        std.sys.arg(mut cmd, "--with-dns")
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Inherit,
+            stdout: std.sys.Stream.Inherit,
+            stderr: std.sys.Stream.Inherit,
+            own_group: false,
+            reset_sigpipe: true,
+        })?
+    } catch {
+        _ => return .Err("cannot run $script")
+    }
+    let exit = try {
+        child.wait()?
+    } catch {
+        _ => return .Err("TUN setup failed")
+    }
+    let ok = match exit {
+        .Code { code } => code == 0u8
+        .Signal { .. } => false
+        .Unknown => false
+    }
+    if !ok {
+        return .Err("TUN setup failed")
+    }
+    sayln("TUN setup finished; enable TUN in the GUI or run: vena --tun")
+    .Ok(0)
+}
+
 fn cmd_shortcuts(opts: Options) -> std.Result<u8, str> needs { std.sys.Stdio } {
     let control = "${opts.home}/control"
     sayln("Vena global shortcut setup")
@@ -580,8 +673,9 @@ fn cmd_shortcuts(opts: Options) -> std.Result<u8, str> needs { std.sys.Stdio } {
     sayln("  The vena-tray helper registers Super+Shift+V (show Vena) and")
     sayln("  Super+Shift+P (toggle system proxy) with XGrabKey automatically.")
     sayln("")
-    sayln("Wayland / Hyprland / Sway (apps cannot grab global keys directly):")
-    sayln("  Add these binds to your compositor configuration:")
+    sayln("Wayland:")
+    sayln("  Hyprland and compositors with the GlobalShortcuts portal register automatically.")
+    sayln("  If your compositor has no portal support, add these binds to its configuration:")
     sayln("")
     sayln("  bind = SUPER SHIFT, V, exec, sh -c 'printf show > \"${control}\"'")
     sayln("  bind = SUPER SHIFT, P, exec, sh -c 'printf proxy > \"${control}\"'")
@@ -632,6 +726,7 @@ pub fn main() -> u8 {
                 "validate" | "check" => cmd_validate(opts)
                 "proxy" => cmd_proxy(opts)
                 "shortcuts" => cmd_shortcuts(opts)
+                "tun-setup" => cmd_tun_setup(opts)
                 "rm" | "remove" => cmd_rm(opts)
                 _ => .Err("unknown command '$cmd' (try --help)")
             }

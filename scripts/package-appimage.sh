@@ -26,7 +26,8 @@ fi
 
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" \
-    "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+    "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps" \
+    "$APPDIR/usr/share/vena"
 
 cp "$ROOT/vena" "$APPDIR/usr/bin/vena"
 cp "$ROOT/bin/mihomo" "$APPDIR/usr/bin/mihomo"
@@ -39,6 +40,8 @@ cp "$ROOT/assets/vena.desktop" "$APPDIR/vena.desktop"
 cp "$ROOT/assets/vena.svg" "$APPDIR/vena.svg"
 cp "$ROOT/assets/vena.svg" "$APPDIR/.DirIcon"
 cp "$ROOT/assets/vena.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/vena.svg"
+cp "$ROOT/scripts/setup-tun.sh" "$APPDIR/usr/share/vena/setup-tun.sh"
+chmod 0755 "$APPDIR/usr/share/vena/setup-tun.sh"
 
 # Bundle the non-glibc shared libraries the binaries need. The Vulkan loader is
 # bundled, but the Vulkan ICD (GPU driver) must be provided by the host.

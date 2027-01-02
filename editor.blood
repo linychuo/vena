@@ -132,6 +132,47 @@ pub fn finish_profile_edit(paths: Paths, id: str, mihomo: str) -> std.Result<Edi
     .Ok(EditResult { changed: true, note: "profile '$id' updated and validated" })
 }
 
+/// Validates `text` as profile `id` with `mihomo -t` and replaces the original only on success.
+/// Used by the built-in editor so saving stays inside the GUI session.
+pub fn save_profile_text(paths: Paths, id: str, mihomo: str, text: str) -> std.Result<EditResult, str> needs { std.sys.Fs, std.sys.Process } {
+    if !valid_id(id) {
+        return .Err("invalid profile id '$id'")
+    }
+    let source = "${paths.profiles}/${id}.yaml"
+    let old_text = try {
+        std.sys.Fs.read_text(source)?
+    } catch {
+        _ => return .Err("cannot read $source")
+    }
+    if text == old_text {
+        return .Ok(EditResult { changed: false, note: "profile '$id' unchanged" })
+    }
+    let temp = "${paths.profiles}/.${id}.yaml.edit"
+    try {
+        let _ = std.sys.Fs.write_atomic(temp, std.bytes.of_str(text))?
+    } catch {
+        _ => return .Err("cannot write draft at $temp")
+    }
+    match validate_profile(paths, temp, mihomo) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = std.sys.Fs.remove(temp) catch { _ => () }
+            return .Err(e)
+        }
+    }
+    let _ = std.sys.Fs.write_atomic("${source}.bak", std.bytes.of_str(old_text)) catch { _ => () }
+    try {
+        let _ = std.sys.Fs.write_atomic(source, std.bytes.of_str(text))?
+    } catch {
+        _ => {
+            let _ = std.sys.Fs.remove(temp) catch { _ => () }
+            return .Err("cannot replace $source")
+        }
+    }
+    let _ = std.sys.Fs.remove(temp) catch { _ => () }
+    .Ok(EditResult { changed: true, note: "profile '$id' updated and validated" })
+}
+
 fn is_terminal_editor(program: str) -> bool {
     let names = ["vi", "vim", "nvim", "hx", "helix", "nano", "micro", "ne", "pico", "joe", "mcedit", "kak", "less"]
     for i in 0..names.len() {
@@ -261,6 +302,59 @@ pub fn edit_profile(paths: Paths, id: str, mihomo: str) -> std.Result<str, str> 
     match finish_profile_edit(paths, id, mihomo) {
         .Ok(r) => .Ok(r.note)
         .Err(e) => .Err(e)
+    }
+}
+
+test "save_profile_text validates before replacing and keeps original on failure" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("vena_editor_save")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let paths = make_paths(Options { home: td.path() })
+        ensure_profile_dirs(paths)
+        let ok_bin = std.sys.which("true", .BinaryOnly) ?? ""
+        let bad_bin = std.sys.which("false", .BinaryOnly) ?? ""
+        assert ok_bin.len() > 0u64
+        assert bad_bin.len() > 0u64
+        let src = "${paths.profiles}/demo.yaml"
+        let write_ok = try {
+            let _ = std.sys.Fs.write_atomic(src.clone(), std.bytes.of_str("mixed-port: 7890\n"))?
+            true
+        } catch {
+            _ => false
+        }
+        assert write_ok
+        let .Ok(same) = save_profile_text(paths, "demo", ok_bin.clone(), "mixed-port: 7890\n") else {
+            assert false
+            return
+        }
+        assert !same.changed
+        match save_profile_text(paths, "demo", bad_bin.clone(), "mixed-port: 7890\nmode: rule\n") {
+            .Err(_) => ()
+            .Ok(_) => assert false
+        }
+        let current = try {
+            std.sys.Fs.read_text(src.clone())?
+        } catch {
+            _ => ""
+        }
+        assert current == "mixed-port: 7890\n"
+        let .Ok(saved) = save_profile_text(paths, "demo", ok_bin.clone(), "mixed-port: 7890\nmode: rule\n") else {
+            assert false
+            return
+        }
+        assert saved.changed
+        let updated = try {
+            std.sys.Fs.read_text(src.clone())?
+        } catch {
+            _ => ""
+        }
+        assert std.text.contains(updated, "mode: rule")
+        let backup_ok = try {
+            std.sys.Fs.exists("${src}.bak")?
+        } catch {
+            _ => false
+        }
+        assert backup_ok
     }
 }
 

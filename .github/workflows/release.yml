@@ -77,6 +77,14 @@ jobs:
           ./scripts/build-tray.sh
           BLOOD_CPU=generic BLOOD_CC=/tmp/vena-sysroot/bin/wgpu-clang blood build -o vena
 
+      - name: Check and test
+        run: |
+          set -eu
+          export PATH="$HOME/.local/blood:$PATH"
+          BLOOD_CPU=generic BLOOD_CC=/tmp/vena-sysroot/bin/wgpu-clang blood check
+          BLOOD_CPU=generic BLOOD_CC=/tmp/vena-sysroot/bin/wgpu-clang blood test
+          ./scripts/test-tray.sh
+
       - name: Package
         run: |
           set -eu
