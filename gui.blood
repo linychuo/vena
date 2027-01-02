@@ -405,7 +405,7 @@ fn gui_draw_topbar(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
         font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
         color: .Some(t.muted),
     })
-    let version = if s.app.snap.version.len() > 0 { s.app.snap.version.clone() } else { "mihomo" }
+    let version = if s.app.snap.version.len() > 0 { s.app.snap.version.clone() } else { "marrow" }
     let status = profile_idle_text(s)
     let status_ok = s.app.status == "ok"
     let pill_bg = if status_ok { ui.Color.over_srgb(t.surface, ok_color(), 0.16) } else { ui.Color.over_srgb(t.surface, t.subtle, 0.18) }
@@ -607,14 +607,14 @@ fn gui_draw_dashboard(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
         v.row("header", ui.Box { align: .Center }, |mut v| {
             v.col("titles", ui.Box { gap: 2.0 }, |mut v| {
                 v.text("title", "Dashboard", title_st)
-                v.text("sub", "Live overview of mihomo and the active profile", sub_st)
+                v.text("sub", "Live overview of the active profile", sub_st)
             })
             v.spacer("spacer", .Fill, .Fill)
             ui.kit.button(mut v, "open_profiles", "Manage profiles", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .Tab(4u64))
         })
         v.row("stats", ui.Box { gap: 12.0 }, |mut v| {
             let status = profile_idle_text(s)
-            let hint = if s.app.status == "error" { clip_text(s.app.last_error, 40u64) } else { "mihomo ${if s.app.snap.version.len() > 0 { s.app.snap.version.clone() } else { "starting" }}" }
+            let hint = if s.app.status == "error" { clip_text(s.app.last_error, 40u64) } else { "marrow ${if s.app.snap.version.len() > 0 { s.app.snap.version.clone() } else { "starting" }}" }
             gui_draw_stat_card("stat_status", "STATUS", status, hint, if s.app.status == "ok" { ok_color() } else if s.app.status == "error" { danger_color() } else { t.muted }, mut v, t)
             gui_draw_stat_card("stat_mode", "MODE", s.app.snap.mode, "mixed port ${s.app.snap.mixed_port}", t.accent, mut v, t)
             gui_draw_stat_card("stat_conns", "CONNECTIONS", "${s.app.snap.active}", "upload ${fmt_bytes(s.app.snap.upload_total)} · down ${fmt_bytes(s.app.snap.download_total)}", t.text, mut v, t)
@@ -661,7 +661,7 @@ fn gui_draw_dashboard(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
                     ui.kit.button(mut v, "all", "Open", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Tab(3u64))
                 })
                 if s.app.logs.len() == 0 {
-                    v.text("empty", "No log lines yet. Raise mihomo log level if needed.", line_st)
+                    v.text("empty", "No log lines yet. Raise log level if needed.", line_st)
                 }
                 let n = s.app.logs.len()
                 let start: u64 = if n > 6u64 { n - 6u64 } else { 0u64 }
@@ -879,7 +879,7 @@ fn gui_draw_logs(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
         })
         v.scroll("list", ui.Box { h: .Fill, gap: 4.0, style: card_st }, |mut v| {
             if s.app.logs.len() == 0 {
-                v.text("empty", "No log lines yet. Start mihomo with a higher log level.", sub_st)
+                v.text("empty", "No log lines yet. Start with a higher log level.", sub_st)
             }
             let n = s.app.logs.len()
             let i = n
@@ -1026,7 +1026,7 @@ fn gui_draw_editor(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
         v.row("header", ui.Box { align: .Center }, |mut v| {
             v.col("titles", ui.Box { gap: 2.0 }, |mut v| {
                 v.text("title", "Edit profile: ${s.editor_profile}", title_st)
-                v.text("sub", "YAML editor · Save validates with mihomo -t before replacing the profile", sub_st)
+                v.text("sub", "YAML editor · Save validates the profile before replacing it", sub_st)
             })
             v.spacer("spacer", .Fill, .Fill)
             v.text("hint", "Ctrl/Cmd+S save", mono_st)
@@ -1100,7 +1100,7 @@ fn gui_draw(s: GuiState, mut v: ui.View<GuiAction>) {
             } else if s.app.last_error.len() > 0 {
                 s.app.last_error.clone()
             } else if s.app.status == "ok" {
-                "mihomo is running · loopback controller only · ${if s.tun { "TUN enabled" } else { "system proxy ${if s.app.sysproxy { "on" } else { "off" }}" }}"
+                "Marrow is running · ${if s.tun { "TUN enabled" } else { "system proxy ${if s.app.sysproxy { "on" } else { "off" }}" }}"
             } else {
                 s.app.status.clone()
             }
@@ -1266,7 +1266,7 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Pat
                                 app.editor_reveal_y = 0.0
                                 app.save_requested = false
                                 app.tab = 4u64
-                                app.app.notice = "editing ${id} · save validates with mihomo"
+                                app.app.notice = "editing ${id} · save validates the profile"
                                 scene.invalidate()
                             }
                             .None => {
@@ -1449,17 +1449,9 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Pat
         }
         if app.tun_pending {
             app.tun_pending = false
-            match check_tun_ready(mihomo.clone()) {
-                .Ok(()) => {
-                    app.app.notice = "restarting with TUN enabled…"
-                    app.exit_requested = true
-                }
-                .Err(e) => {
-                    app.tun = false
-                    app.app.notice = "TUN unavailable: ${e}"
-                    scene.invalidate()
-                }
-            }
+            app.tun = false
+            app.app.notice = "TUN unavailable: Marrow TUN is not implemented yet"
+            scene.invalidate()
         }
         if app.edit_pending.len() > 0 {
             let id = app.edit_pending.clone()

@@ -1,0 +1,11 @@
+Package {
+    name: "marrow-cli"
+    version: "0.1.0"
+    entry: "marrow_cli.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Scheduler]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "marrow", caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Scheduler] }
+        Dep { name: "tls", caps: [.Fs] }
+    ]
+}

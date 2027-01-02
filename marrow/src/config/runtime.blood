@@ -1,0 +1,47 @@
+namespace marrow
+
+pub fn random_secret() -> std.Result<str, MarrowError> needs { std.sys.Random } {
+    let bytes = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        _ => return .Err(MarrowError { message: "cannot read random bytes for controller secret" })
+    }
+    let out = ""
+    std.enc.push_hex(mut out, bytes, bytes.len())
+    .Ok(out)
+}
+
+pub fn runtime_patch_from_cli(opts: Options) -> RuntimePatch {
+    let patch = RuntimePatch {}
+    patch.mixed_port = opts.mixed_port
+    patch.controller_port = opts.controller_port
+    patch.secret = opts.secret.clone()
+    patch.log_level = opts.log_level.clone()
+    patch
+}
+
+pub fn apply_runtime_config(move cfg: Config, patch: RuntimePatch) -> std.Result<Config, MarrowError> needs { std.sys.Random } {
+    if patch.mixed_port == 0 || patch.mixed_port > 65535 {
+        return .Err(MarrowError { message: "invalid mixed-port ${patch.mixed_port}" })
+    }
+    if patch.controller_port == 0 || patch.controller_port > 65535 {
+        return .Err(MarrowError { message: "invalid controller port ${patch.controller_port}" })
+    }
+    cfg.mixed_port = patch.mixed_port
+    cfg.port = 0
+    cfg.socks_port = 0
+    cfg.redir_port = 0
+    cfg.tproxy_port = 0
+    cfg.allow_lan = false
+    cfg.bind_address = "127.0.0.1"
+    cfg.api.external_controller = "127.0.0.1:${patch.controller_port}"
+    if patch.log_level.len() > 0 {
+        cfg.log_level = patch.log_level.clone()
+    }
+    if patch.secret.len() > 0 {
+        cfg.api.secret = patch.secret.clone()
+    } else if cfg.api.secret.len() == 0 {
+        cfg.api.secret = random_secret()?
+    }
+    .Ok(cfg)
+}

@@ -1,0 +1,108 @@
+namespace marrow_cli
+
+fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("${s}\n") catch { _ => () }
+}
+
+fn write_stderr(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("marrow: ${s}")
+}
+
+fn cmd_validate(opts: marrow.Options) -> std.Result<u8, marrow.MarrowError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let path = if opts.config.len() > 0 {
+        opts.config.clone()
+    } else {
+        std.path.join(opts.home, "config.yaml")
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return .Err(marrow.MarrowError { message: "cannot read configuration '${path}'" })
+    }
+    let cfg = marrow.parse_config(text)?
+    let report = marrow.validate_config(cfg)
+    for i in 0..report.warnings.len() {
+        std.sys.Stdio.eprintln("marrow: warning: ${report.warnings[i]}")
+    }
+    if report.errors.len() > 0 {
+        for i in 0..report.errors.len() {
+            std.sys.Stdio.eprintln("marrow: error: ${report.errors[i]}")
+        }
+        return .Err(marrow.MarrowError { message: "configuration '${path}' is invalid" })
+    }
+    let patched = marrow.apply_runtime_config(cfg, marrow.runtime_patch_from_cli(opts))?
+    write_stdout("marrow: configuration '${path}' is valid (${patched.proxies.len()} proxies, ${patched.proxy_groups.len()} groups, ${patched.rules.len()} rules)")
+    .Ok(0)
+}
+
+fn cmd_run(opts: marrow.Options) -> std.Result<u8, marrow.MarrowError> needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Threads,
+    std.sys.Clock,
+    std.sys.TlsRoots,
+    std.os.Libc,
+} {
+    let path = if opts.config.len() > 0 {
+        opts.config.clone()
+    } else {
+        std.path.join(opts.home, "config.yaml")
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return .Err(marrow.MarrowError { message: "cannot read configuration '${path}'" })
+    }
+    let cfg = marrow.parse_config(text)?
+    let report = marrow.validate_config(cfg)
+    for i in 0..report.warnings.len() {
+        std.sys.Stdio.eprintln("marrow: warning: ${report.warnings[i]}")
+    }
+    if report.errors.len() > 0 {
+        for i in 0..report.errors.len() {
+            std.sys.Stdio.eprintln("marrow: error: ${report.errors[i]}")
+        }
+        return .Err(marrow.MarrowError { message: "configuration '${path}' is invalid" })
+    }
+    let patched = marrow.apply_runtime_config(cfg, marrow.runtime_patch_from_cli(opts))?
+    write_stdout("marrow: loaded ${patched.proxies.len()} proxies, ${patched.proxy_groups.len()} groups, ${patched.rules.len()} rules")
+    write_stdout("marrow: controller http://${patched.api.external_controller} mixed-port ${patched.mixed_port}")
+    let state = marrow.core_state_from_config(move patched)
+    let snap = marrow.core_snapshot(state)
+    write_stdout("marrow: core state ready (${snap.groups.len()} groups, ${snap.active} active connections, ${snap.version})")
+    write_stdout("marrow: starting mixed inbound")
+    let shared = std.sync.Shared.new_mutex<marrow.CoreState>(move state)
+    marrow.run_mixed_server(move shared)?
+    .Ok(0)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live } {
+        let args = std.os.args()
+        let opts = marrow.parse_cli_args(args)
+        if opts.show_help {
+            write_stdout(marrow.help_text())
+            return 0
+        }
+        if opts.show_version {
+            write_stdout(marrow.version_text())
+            return 0
+        }
+        let result: std.Result<u8, marrow.MarrowError> = if opts.test_only {
+            cmd_validate(opts)
+        } else {
+            cmd_run(opts)
+        }
+        match result {
+            .Ok(code) => code
+            .Err(e) => {
+                write_stderr(e.message)
+                1
+            }
+        }
+    }
+}

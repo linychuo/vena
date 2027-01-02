@@ -1,0 +1,219 @@
+namespace marrow
+
+fn trojan_send_header(move stream: tls.io.Stream, header: Vec<u8>) -> std.Result<tls.io.Stream, MarrowError> needs {
+    std.sys.Net,
+    tls.Tls,
+} {
+    let off: u64 = 0u64
+    loop (st: tls.io.Stream = stream) {
+        if off >= header.len() {
+            break .Ok(move st)
+        }
+        let (next, flow) = tls.io.Stream.write(st, header[off..header.len()])
+        match flow {
+            tls.io.Flow.Moved { n } => {
+                off = off + n
+                continue(next)
+            }
+            tls.io.Flow.Blocked => {
+                next.close()
+                break .Err(MarrowError { message: "Trojan TLS stream blocked while sending header" })
+            }
+            tls.io.Flow.Ended => {
+                next.close()
+                break .Err(MarrowError { message: "Trojan TLS stream closed while sending header" })
+            }
+            tls.io.Flow.Failed { error: _ } => {
+                next.close()
+                break .Err(MarrowError { message: "Trojan TLS stream failed while sending header" })
+            }
+        }
+    }
+}
+
+/// Connects to a Trojan server, performs TLS 1.3, and sends the Trojan request header.
+/// Returns the established TLS stream ready for plaintext relay.
+pub fn open_trojan_tunnel(spec: OutboundSpec, target: Target) -> std.Result<tls.io.Stream, MarrowError> needs {
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    std.os.Libc,
+} {
+    let fd = dial_direct(spec.server, spec.port)?
+    let roots = try {
+        tls.TrustStore.system()?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(MarrowError { message: "Trojan: cannot load system trust store" })
+        }
+    }
+    if spec.skip_cert_verify {
+        roots.skip_verification()
+    }
+    let sni = if spec.sni.len() > 0 { ascii_lower(spec.sni) } else { ascii_lower(spec.server) }
+    let cfg = tls.ClientConfig {
+        server_name: tls.ServerName.Dns { name: sni },
+        roots: roots,
+        alpn: [],
+        sig_schemes: [],
+        groups: [],
+    }
+    let seed_bytes = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(MarrowError { message: "Trojan: cannot generate TLS seed" })
+        }
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        seed[i] = seed_bytes[i]
+    }
+    let now = std.sys.Clock.wall()
+    let hs = try {
+        tls.io.Handshake.client_manual(move cfg, move fd, seed, now)?
+    } catch {
+        _ => return .Err(MarrowError { message: "Trojan: TLS handshake setup failed" })
+    }
+    let stream: tls.io.Stream = try {
+        loop (state: tls.io.Handshake = hs) {
+            match state.advance()? {
+                tls.io.Drive.Open { stream: opened } => break opened
+                tls.io.Drive.Waiting { hs: waiting } => continue(waiting)
+            }
+        }
+    } catch {
+        _ => return .Err(MarrowError { message: "Trojan: TLS handshake failed" })
+    }
+    let header = match build_trojan_request(spec.password, target, 1u8) {
+        .Ok(h) => h
+        .Err(e) => {
+            stream.close()
+            return .Err(e)
+        }
+    }
+    trojan_send_header(stream, header)
+}
+
+fn trojan_record(state: std.sync.Shared<std.sync.Mutex<CoreState>>, id: str, up: u64, down: u64) {
+    std.sync.Shared.with_mutex<CoreState, ()>(state, { mut s: CoreState =>
+        core_connection_delta(mut s, id, up, down)
+    })
+}
+
+/// Relays plaintext between the local mixed client socket and the Trojan TLS stream.
+pub fn relay_trojan(
+    client_raw: i32,
+    move stream: tls.io.Stream,
+    state: std.sync.Shared<std.sync.Mutex<CoreState>>,
+    id: str,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    tls.Tls,
+    std.os.Libc,
+} {
+    let tls_raw = tls.io.Stream.borrow_fd(stream).raw_fd()
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => {
+            stream.close()
+            return ()
+        }
+    }
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    let reg_c = try {
+        std.sys.Poll.register(mut poll, client_raw, std.sys.Token { raw: 0u64 }, interest)?
+        true
+    } catch {
+        _ => false
+    }
+    let reg_t = try {
+        std.sys.Poll.register(mut poll, tls_raw, std.sys.Token { raw: 1u64 }, interest)?
+        true
+    } catch {
+        _ => false
+    }
+    if !reg_c || !reg_t {
+        std.sys.Poll.close(mut poll) ?? ()
+        stream.close()
+        return ()
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let client_open = true
+    let tls_open = true
+    let client_buf = std.bytes.Bytes.with_capacity(16384)
+    let plain = std.bytes.Bytes.with_capacity(16384)
+    let finished_stream: tls.io.Stream = loop (st: tls.io.Stream = stream) {
+        if !client_open && !tls_open {
+            break st
+        }
+        events.clear()
+        let ready = try {
+            std.sys.Poll.wait(mut poll, mut events, .Some(200_000_000u64))?
+        } catch {
+            _ => break st
+        }
+        if ready == 0 {
+            continue(st)
+        }
+        let ev = events[0]
+        if ev.token.raw == 0u64 && client_open && ev.readable {
+            client_buf.clear()
+            let n = recv_raw(client_raw, mut client_buf, 16384)
+            if n > 0 {
+                let data = client_buf.view_of()
+                let (next, flow) = tls.io.Stream.write(st, data)
+                match flow {
+                    tls.io.Flow.Moved { n: moved } => {
+                        if moved < data.len() {
+                            break next
+                        }
+                        trojan_record(state, id, n.to_u64(), 0u64)
+                        continue(next)
+                    }
+                    tls.io.Flow.Blocked => break next
+                    tls.io.Flow.Ended => break next
+                    tls.io.Flow.Failed { error: _ } => break next
+                }
+            } else if n == 0 {
+                client_open = false
+                std.sys.Poll.deregister(mut poll, client_raw) ?? ()
+                continue(st)
+            } else {
+                break st
+            }
+        } else if ev.token.raw == 1u64 && tls_open && ev.readable {
+            plain.clear()
+            let (next, flow) = tls.io.Stream.read(st, mut plain)
+            match flow {
+                tls.io.Flow.Moved { n: moved } => {
+                    if moved > 0 {
+                        if !send_all_raw(client_raw, plain.view_of()) {
+                            break next
+                        }
+                        trojan_record(state, id, 0u64, moved)
+                    }
+                    continue(next)
+                }
+                tls.io.Flow.Blocked => continue(next)
+                tls.io.Flow.Ended => {
+                    tls_open = false
+                    shutdown_raw(client_raw)
+                    std.sys.Poll.deregister(mut poll, tls_raw) ?? ()
+                    continue(next)
+                }
+                tls.io.Flow.Failed { error: _ } => break next
+            }
+        }
+        continue(st)
+    }
+    finished_stream.close()
+    std.sys.Poll.close(mut poll) ?? ()
+}

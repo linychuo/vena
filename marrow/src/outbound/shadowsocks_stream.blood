@@ -1,0 +1,320 @@
+namespace marrow
+
+pub struct SsTunnel {
+    pub raw_fd: i32 = -1
+    pub cipher: str = ""
+    pub master_key: Vec<u8> = []
+    pub enc_key: Vec<u8> = []
+    pub enc_counter: u64 = 0
+    pub salt_len: u64 = 0
+    pub key_len: u64 = 0
+}
+
+pub fn ss_encode_chunk(cipher: str, key: [u8], counter: u64, plain: [u8]) -> std.Result<(Vec<u8>, u64), MarrowError> {
+    if plain.len() > 0x3fffu64 {
+        return .Err(MarrowError { message: "Shadowsocks chunk exceeds 0x3fff bytes" })
+    }
+    let len_plain: Vec<u8> = [((plain.len() >> 8u64) & 255u64).to_u8(), (plain.len() & 255u64).to_u8()].to_vec()
+    let len_nonce = ss_nonce(counter)
+    let sealed_len = ss_seal(cipher, key, len_nonce.view_of(), len_plain.view_of())?
+    let payload_nonce = ss_nonce(counter + 1u64)
+    let sealed_payload = ss_seal(cipher, key, payload_nonce.view_of(), plain)?
+    let out = std.bytes.Bytes.with_capacity(sealed_len.len() + sealed_payload.len())
+    out.push_bytes(sealed_len.view_of())
+    out.push_bytes(sealed_payload.view_of())
+    .Ok((out.view_of().to_vec(), counter + 2u64))
+}
+
+fn ss_close_raw(raw: i32) needs { std.sys.Net, std.os.Libc } {
+    if raw >= 0 {
+        let f = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+fn ss_send_raw_all(raw: i32, data: [u8]) -> bool needs { std.sys.Net, std.os.Libc } {
+    if data.len() == 0 {
+        return true
+    }
+    let f = std.os.from_raw(raw)
+    let ok = try {
+        std.sys.Net.send(f, data)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+fn ss_recv_raw(raw: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> i64 needs { std.sys.Net, std.os.Libc } {
+    let f = std.os.from_raw(raw)
+    let out: i64 = try {
+        std.sys.Net.recv_upto(f, mut dst, max_bytes)?.to_i64()
+    } catch {
+        _ => -1
+    }
+    let _ = std.os.into_raw(move f)
+    out
+}
+
+fn ss_shutdown_raw(raw: i32) needs { std.sys.Net, std.os.Libc } {
+    let f = std.os.from_raw(raw)
+    let _ = try std.sys.Net.shutdown_write(f)
+    let _ = std.os.into_raw(move f)
+}
+
+pub fn close_shadowsocks_tunnel(move tunnel: SsTunnel) needs { std.sys.Net, std.os.Libc } {
+    ss_close_raw(tunnel.raw_fd)
+}
+
+pub fn open_shadowsocks_tunnel(spec: OutboundSpec, target: Target) -> std.Result<SsTunnel, MarrowError> needs {
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Random,
+    std.os.Libc,
+} {
+    let cipher = spec.cipher.clone()
+    let key_len = match shadowsocks_key_len(cipher) {
+        .Some(v) => v
+        .None => return .Err(MarrowError { message: "unsupported Shadowsocks cipher '${cipher}'" })
+    }
+    let salt_len = match shadowsocks_salt_len(cipher) {
+        .Some(v) => v
+        .None => return .Err(MarrowError { message: "unsupported Shadowsocks cipher '${cipher}'" })
+    }
+    if spec.password.len() == 0 {
+        return .Err(MarrowError { message: "Shadowsocks password is empty" })
+    }
+    let master_key = evp_bytes_to_key(spec.password, key_len)
+    let fd = dial_direct(spec.server, spec.port)?
+    let raw = std.os.into_raw(move fd)
+    let salt = try {
+        std.sys.Random.bytes(salt_len)?
+    } catch {
+        _ => {
+            ss_close_raw(raw)
+            return .Err(MarrowError { message: "cannot generate Shadowsocks salt" })
+        }
+    }
+    let enc_key = match shadowsocks_subkey(master_key.view_of(), salt.view_of(), cipher) {
+        .Ok(k) => k
+        .Err(e) => {
+            ss_close_raw(raw)
+            return .Err(e)
+        }
+    }
+    let header = match ss_target_header(target.host, target.port) {
+        .Ok(v) => v
+        .Err(e) => {
+            ss_close_raw(raw)
+            return .Err(e)
+        }
+    }
+    let encoded = match ss_encode_chunk(cipher, enc_key.view_of(), 0u64, header.view_of()) {
+        .Ok((chunk, next)) => (chunk, next)
+        .Err(e) => {
+            ss_close_raw(raw)
+            return .Err(e)
+        }
+    }
+    let wire = std.bytes.Bytes.with_capacity(salt.len() + encoded.0.len())
+    wire.push_bytes(salt.view_of())
+    wire.push_bytes(encoded.0.view_of())
+    if !ss_send_raw_all(raw, wire.view_of()) {
+        ss_close_raw(raw)
+        return .Err(MarrowError { message: "failed to send Shadowsocks header" })
+    }
+    let tunnel = SsTunnel {}
+    tunnel.raw_fd = raw
+    tunnel.cipher = cipher
+    tunnel.master_key = master_key
+    tunnel.enc_key = enc_key
+    tunnel.enc_counter = encoded.1
+    tunnel.salt_len = salt_len
+    tunnel.key_len = key_len
+    .Ok(tunnel)
+}
+
+fn record_ss_traffic(state: std.sync.Shared<std.sync.Mutex<CoreState>>, id: str, up: u64, down: u64) {
+    std.sync.Shared.with_mutex<CoreState, ()>(state, { mut s: CoreState =>
+        core_connection_delta(mut s, id, up, down)
+    })
+}
+
+/// Relays plaintext from `client_raw` through an established Shadowsocks tunnel until EOF.
+/// Closes `tunnel.raw_fd` before returning.
+pub fn relay_shadowsocks(client_raw: i32, move tunnel: SsTunnel, state: std.sync.Shared<std.sync.Mutex<CoreState>>, id: str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.os.Libc,
+} {
+    let ss_raw = tunnel.raw_fd
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => {
+            ss_close_raw(ss_raw)
+            return ()
+        }
+    }
+    let tok_c = std.sys.Token { raw: 0u64 }
+    let tok_s = std.sys.Token { raw: 1u64 }
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    let reg_c = try {
+        std.sys.Poll.register(mut poll, client_raw, tok_c, interest)?
+        true
+    } catch {
+        _ => false
+    }
+    let reg_s = try {
+        std.sys.Poll.register(mut poll, ss_raw, tok_s, interest)?
+        true
+    } catch {
+        _ => false
+    }
+    if !reg_c || !reg_s {
+        std.sys.Poll.close(mut poll) ?? ()
+        ss_close_raw(ss_raw)
+        return ()
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let client_open = true
+    let upstream_open = true
+    let enc_counter = tunnel.enc_counter
+    let MAX_CHUNK: u64 = 0x3fffu64
+    let client_buf = std.bytes.Bytes.with_capacity(16384)
+    let ss_buf = std.bytes.Bytes.with_capacity(32768)
+    let mut_dec_key: Vec<u8> = []
+    let mut_dec_salted = false
+    let mut_dec_counter: u64 = 0u64
+    loop {
+        if !client_open && !upstream_open {
+            break
+        }
+        events.clear()
+        let ready = try {
+            std.sys.Poll.wait(mut poll, mut events, .None)?
+        } catch {
+            _ => break
+        }
+        if ready == 0 {
+            continue
+        }
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token.raw == 0u64 && client_open && ev.readable {
+                client_buf.clear()
+                let n = ss_recv_raw(client_raw, mut client_buf, 16384)
+                if n > 0 {
+                    let total = n.to_u64()
+                    let off: u64 = 0
+                    let mut_counter = enc_counter
+                    while off < total {
+                        let remain = total - off
+                        let take = if remain > MAX_CHUNK { MAX_CHUNK } else { remain }
+                        let chunk = match ss_encode_chunk(
+                            tunnel.cipher,
+                            tunnel.enc_key.view_of(),
+                            mut_counter,
+                            client_buf.view_range(off, off + take),
+                        ) {
+                            .Ok((c, next)) => (c, next)
+                            .Err(_) => break
+                        }
+                        if !ss_send_raw_all(ss_raw, chunk.0.view_of()) {
+                            break
+                        }
+                        mut_counter = chunk.1
+                        off = off + take
+                    }
+                    enc_counter = mut_counter
+                    record_ss_traffic(state, id, total, 0u64)
+                } else if n == 0 {
+                    client_open = false
+                    ss_shutdown_raw(ss_raw)
+                    std.sys.Poll.deregister(mut poll, client_raw) ?? ()
+                    if !upstream_open {
+                        break
+                    }
+                } else {
+                    break
+                }
+            } else if ev.token.raw == 1u64 && upstream_open && ev.readable {
+                let n = ss_recv_raw(ss_raw, mut ss_buf, 16384)
+                if n > 0 {
+                    // Decode as many complete frames as available.
+                    loop {
+                        if !mut_dec_salted {
+                            if ss_buf.len() < tunnel.salt_len {
+                                break
+                            }
+                            let salt = ss_buf.view_range(0u64, tunnel.salt_len).to_vec()
+                            ss_buf.consume(tunnel.salt_len)
+                            mut_dec_key = match shadowsocks_subkey(tunnel.master_key.view_of(), salt.view_of(), tunnel.cipher) {
+                                .Ok(v) => v
+                                .Err(_) => {
+                                    upstream_open = false
+                                    break
+                                }
+                            }
+                            mut_dec_salted = true
+                            mut_dec_counter = 0u64
+                        }
+                        if ss_buf.len() < 18u64 {
+                            break
+                        }
+                        let sealed_len = ss_buf.view_range(0u64, 18u64).to_vec()
+                        let len_plain = match ss_open(tunnel.cipher, mut_dec_key.view_of(), ss_nonce(mut_dec_counter).view_of(), sealed_len.view_of()) {
+                            .Ok(v) => v
+                            .Err(_) => {
+                                upstream_open = false
+                                break
+                            }
+                        }
+                        if len_plain.len() != 2u64 {
+                            upstream_open = false
+                            break
+                        }
+                        let payload_len = (len_plain[0].to_u64() << 8u64) | len_plain[1].to_u64()
+                        let need = 18u64 + payload_len + 16u64
+                        if ss_buf.len() < need {
+                            break
+                        }
+                        let sealed_payload = ss_buf.view_range(18u64, need).to_vec()
+                        let plain = match ss_open(tunnel.cipher, mut_dec_key.view_of(), ss_nonce(mut_dec_counter + 1u64).view_of(), sealed_payload.view_of()) {
+                            .Ok(v) => v
+                            .Err(_) => {
+                                upstream_open = false
+                                break
+                            }
+                        }
+                        ss_buf.consume(need)
+                        mut_dec_counter = mut_dec_counter + 2u64
+                        if plain.len() > 0 {
+                            if !ss_send_raw_all(client_raw, plain.view_of()) {
+                                upstream_open = false
+                                break
+                            }
+                            record_ss_traffic(state, id, 0u64, plain.len())
+                        }
+                    }
+                    if !upstream_open && ss_buf.len() > 0 {
+                        break
+                    }
+                } else if n == 0 {
+                    upstream_open = false
+                    ss_shutdown_raw(client_raw)
+                    std.sys.Poll.deregister(mut poll, ss_raw) ?? ()
+                    if !client_open {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    ss_close_raw(ss_raw)
+}

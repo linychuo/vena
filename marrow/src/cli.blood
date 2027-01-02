@@ -1,0 +1,106 @@
+namespace marrow
+
+pub struct Options {
+    pub config: str = ""
+    pub home: str = ""
+    pub mixed_port: u64 = 7890
+    pub controller_port: u64 = 19090
+    pub secret: str = ""
+    pub log_level: str = ""
+    pub test_only: bool = false
+    pub show_version: bool = false
+    pub show_help: bool = false
+}
+
+pub fn version_text() -> str {
+    "marrow 0.1.0"
+}
+
+pub fn help_text() -> str {
+    let out = ""
+    out.push("marrow: Blood proxy core for Vena\n")
+    out.push("usage: marrow [options]\n")
+    out.push("\n")
+    out.push("options:\n")
+    out.push("  -f, --config PATH        Clash/Mihomo YAML configuration file\n")
+    out.push("  -d, --dir DIR            working/data directory (default: $$XDG_CONFIG_HOME/marrow or ~/.config/marrow)\n")
+    out.push("  -t, --test               validate configuration and exit\n")
+    out.push("      --mixed-port PORT    loopback mixed port (default: 7890)\n")
+    out.push("      --controller-port P  loopback controller port (default: 19090)\n")
+    out.push("      --secret SECRET      fixed controller secret (default: random per run)\n")
+    out.push("      --log-level LEVEL    log level (default: from config or info)\n")
+    out.push("  -v, --version            show version\n")
+    out.push("  -h, --help               show this help\n")
+    out
+}
+
+fn parse_port(s: str, fallback: u64) -> u64 {
+    let v = std.num.parse_u64(s) ?? fallback
+    if v <= 65535 { v } else { fallback }
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> Options needs { std.sys.Env } {
+    let opts = Options {}
+    let home = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(base) => "${base}/marrow"
+        .None => {
+            let h = std.sys.Env.var("HOME") ?? "."
+            "${h}/.config/marrow"
+        }
+    }
+    opts.home = home
+    loop (i: u64 = 0) {
+        if i >= args.len() {
+            break
+        }
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+            continue(i + 1)
+        } else if a == "-v" || a == "--version" {
+            opts.show_version = true
+            continue(i + 1)
+        } else if a == "-t" || a == "--test" {
+            opts.test_only = true
+            continue(i + 1)
+        } else if a == "-f" || a == "--config" {
+            if i + 1 < args.len() {
+                opts.config = args[i + 1].clone()
+                continue(i + 2)
+            }
+            continue(i + 1)
+        } else if a == "-d" || a == "--dir" || a == "--home" {
+            if i + 1 < args.len() {
+                opts.home = args[i + 1].clone()
+                continue(i + 2)
+            }
+            continue(i + 1)
+        } else if a == "--mixed-port" {
+            if i + 1 < args.len() {
+                opts.mixed_port = parse_port(args[i + 1], opts.mixed_port)
+                continue(i + 2)
+            }
+            continue(i + 1)
+        } else if a == "--controller-port" {
+            if i + 1 < args.len() {
+                opts.controller_port = parse_port(args[i + 1], opts.controller_port)
+                continue(i + 2)
+            }
+            continue(i + 1)
+        } else if a == "--secret" {
+            if i + 1 < args.len() {
+                opts.secret = args[i + 1].clone()
+                continue(i + 2)
+            }
+            continue(i + 1)
+        } else if a == "--log-level" {
+            if i + 1 < args.len() {
+                opts.log_level = args[i + 1].clone()
+                continue(i + 2)
+            }
+            continue(i + 1)
+        }
+        continue(i + 1)
+    }
+    opts
+}

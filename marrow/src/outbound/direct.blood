@@ -1,0 +1,45 @@
+namespace marrow
+
+pub fn resolve_target(host: str, port: u64) -> std.Result<Vec<std.sys.SocketAddr>, MarrowError> needs { std.sys.Dns } {
+    if host.len() == 0 {
+        return .Err(MarrowError { message: "empty target host" })
+    }
+    if port == 0 || port > 65535 {
+        return .Err(MarrowError { message: "invalid target port ${port}" })
+    }
+    let ips = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        _ => return .Err(MarrowError { message: "cannot resolve host '${host}'" })
+    }
+    if ips.len() == 0 {
+        return .Err(MarrowError { message: "host '${host}' resolved to no addresses" })
+    }
+    let out: Vec<std.sys.SocketAddr> = []
+    let port16 = port.to_u16()
+    for i in 0..ips.len() {
+        let addr = try {
+            std.sys.SocketAddr.parse_ip(ips[i], port16)?
+        } catch {
+            _ => continue
+        }
+        out.push(addr)
+    }
+    if out.len() == 0 {
+        return .Err(MarrowError { message: "host '${host}' returned no usable IP address" })
+    }
+    .Ok(out)
+}
+
+pub fn dial_direct(host: str, port: u64) -> std.Result<std.os.Fd, MarrowError> needs { std.sys.Dns, std.sys.Net } {
+    let addrs = resolve_target(host, port)?
+    for i in 0..addrs.len() {
+        let fd = try {
+            std.sys.Net.connect(addrs[i], .None)?
+        } catch {
+            _ => continue
+        }
+        return .Ok(fd)
+    }
+    .Err(MarrowError { message: "cannot connect to '${host}:${port}'" })
+}

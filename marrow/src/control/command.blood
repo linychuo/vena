@@ -1,0 +1,49 @@
+namespace marrow
+
+/// Applies one in-process control command to the shared core state and returns an event.
+/// The caller keeps ownership of `state`; the command only borrows it under the mutex.
+pub fn apply_core_command(state: std.sync.Shared<std.sync.Mutex<CoreState>>, move cmd: CoreCommand) -> CoreEvent needs {
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Clock,
+} {
+    match cmd {
+        .Select { group, node } => {
+            let res = std.sync.Shared.with_mutex<CoreState, std.Result<CoreSnapshot, MarrowError>>(state, { mut s: CoreState =>
+                core_select(mut s, group, node)
+            })
+            match res {
+                .Ok(snap) => .Snapshot(snap)
+                .Err(e) => .Failed(e.message)
+            }
+        }
+        .Disconnect { id } => {
+            let removed = std.sync.Shared.with_mutex<CoreState, bool>(state, { mut s: CoreState =>
+                core_disconnect(mut s, id)
+            })
+            if removed {
+                .Notice("connection closed".clone())
+            } else {
+                .Failed("connection not found".clone())
+            }
+        }
+        .Delay { name } => {
+            match probe_outbound_delay(state, name.clone()) {
+                .Ok(ms) => .Notice("${name}: ${ms} ms".clone())
+                .Err(e) => .Failed(e.message)
+            }
+        }
+        .Reload { config } => {
+            let snap = std.sync.Shared.with_mutex<CoreState, CoreSnapshot>(state, { mut s: CoreState =>
+                core_reload(mut s, move config)
+            })
+            .Snapshot(snap)
+        }
+        .Stop => {
+            std.sync.Shared.with_mutex<CoreState, ()>(state, { mut s: CoreState =>
+                s.stop_requested = true
+            })
+            .Notice("stop requested".clone())
+        }
+    }
+}

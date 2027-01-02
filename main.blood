@@ -1,7 +1,7 @@
 namespace vena
 
 fn print_help() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("vena: a Blood desktop front-end for mihomo")
+    std.sys.Stdio.eprintln("vena: a native Blood desktop proxy client")
     std.sys.Stdio.eprintln("usage: vena [run|gui] [options]")
     std.sys.Stdio.eprintln("       vena import <config.yaml|url> [--name NAME]")
     std.sys.Stdio.eprintln("       vena profiles")
@@ -12,22 +12,20 @@ fn print_help() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("       vena proxy <on|off>")
     std.sys.Stdio.eprintln("       vena rm <id>")
     std.sys.Stdio.eprintln("       vena shortcuts")
-    std.sys.Stdio.eprintln("       vena tun-setup [--with-dns]")
     std.sys.Stdio.eprintln("options:")
     std.sys.Stdio.eprintln("  --home DIR              data directory (default: $$XDG_CONFIG_HOME/vena or ~/.vena)")
-    std.sys.Stdio.eprintln("  --mihomo PATH           mihomo binary (default: $$MIHOMO_BIN or mihomo)")
     std.sys.Stdio.eprintln("  --config PATH           use this Clash config for this run (patched at runtime)")
     std.sys.Stdio.eprintln("  --mixed-port PORT       loopback mixed port in the runtime config (default: 7890)")
     std.sys.Stdio.eprintln("  --controller-port PORT  loopback REST controller port (default: 19090)")
-    std.sys.Stdio.eprintln("  --log-level LEVEL       mihomo log level (default: info)")
+    std.sys.Stdio.eprintln("  --log-level LEVEL       log level (default: info)")
     std.sys.Stdio.eprintln("  --secret SECRET         fixed controller secret (default: generated per run)")
     std.sys.Stdio.eprintln("  --geo-dir DIR           directory containing GeoIP/GeoSite/mmdb files")
     std.sys.Stdio.eprintln("  --name NAME             profile name/id for 'import'")
     std.sys.Stdio.eprintln("  --auto-update MINUTES   refresh stale subscriptions on start (0 disables, default 0)")
-    std.sys.Stdio.eprintln("  --tun                   enable TUN mode (needs /dev/net/tun and cap_net_admin)")
+    std.sys.Stdio.eprintln("  --tun                   reserved (TUN not implemented in Marrow yet)")
     std.sys.Stdio.eprintln("  --with-dns              with 'vena tun-setup', also set /etc/resolv.conf to public DNS")
     std.sys.Stdio.eprintln("  -h, --help              show this help")
-    std.sys.Stdio.eprintln("runtime config: loopback-only inbound, generated controller secret, TUN/iptables/DNS listener off")
+    std.sys.Stdio.eprintln("embedded Marrow kernel · loopback only · no mihomo dependency")
     std.sys.Stdio.eprintln("GUI: native Blood pkg/ui window; tray and global shortcut helper vena-tray starts automatically")
 }
 
@@ -96,23 +94,20 @@ struct SessionOutcome {
 }
 
 fn run_session(opts: Options, paths: Paths, label: str, initial_notice: str) -> std.Result<SessionOutcome, str> needs {
-    http.Client,
-    http.HostLookup,
-    tls.Tls,
     std.sys.Host,
     std.sys.Stdio,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Random,
+    std.sys.Dns,
+    std.sys.Threads,
     std.sys.TlsRoots,
     std.tasks.Tasks,
     std.os.Libc,
-    std.os.ExitCleanup,
     ui.WindowHost,
 } {
     let using_external = opts.config.len() > 0
-    let config_home_dir = config_home()
     if !using_external && opts.auto_update > 0 {
         match maybe_refresh(paths, label.clone(), opts.auto_update) {
             .Ok(true) => {
@@ -146,130 +141,11 @@ fn run_session(opts: Options, paths: Paths, label: str, initial_notice: str) -> 
     }
     let runtime_text = patch_config(source_text, opts.controller_port, secret.clone(), opts.mixed_port, opts.log_level.clone(), opts.tun)
     try {
-        std.sys.write_text(paths.config, runtime_text)?
+        std.sys.write_text(paths.config, runtime_text.clone())?
     } catch {
         _ => return .Err("cannot write runtime config ${paths.config}")
     }
-    let geo_dir = if opts.geo_dir.len() > 0 {
-        opts.geo_dir.clone()
-    } else {
-        parent_dir(source.clone())
-    }
-    ensure_geodata(paths.home.clone(), geo_dir)
-    if opts.tun {
-        match check_tun_ready(opts.mihomo.clone()) {
-            .Ok(()) => ()
-            .Err(e) => return .Err(e)
-        }
-    }
-    let child = try {
-        start_mihomo(paths, opts.mihomo.clone())?
-    } catch {
-        std.sys.IoError { .. } => return .Err("cannot start ${opts.mihomo}")
-    }
-    defer stop_child(move child)
-    let base = paths.controller.clone()
-    match wait_ready(base.clone(), secret.clone(), 80) {
-        .Ok(()) => ()
-        .Err(e) => return .Err("$e (see ${paths.log})")
-    }
-    let profiles = match list_profiles(paths) {
-        .Ok(v) => v
-        .Err(_) => std.Vec.new<ProfileEntry>()
-    }
-    let inbox = std.sync.Channel.new<Msg>(32)
-    let sink = inbox.sink()
-    let cmd_inbox = std.sync.Channel.new<Command>(16)
-    let cmd_sink = cmd_inbox.sink()
-    let state = AppState { profile: label.clone(), profiles: profiles, notice: initial_notice.clone() }
-    let rc: i32 = 1
-    let switch_to = ""
-    let refresh = ""
-    let edit = ""
-    let import_url = ""
-    let import_path = ""
-    let import_name = ""
-    let sysproxy = false
-    let tun_now = opts.tun
-    let tun_changed = false
-    let notice = ""
-    let remove_to = ""
-    let reload_to = ""
-    let gui_error = ""
-    scope {
-        let scope_tok = std.tasks.scope_token()
-        let worker = fork {
-            let task_sink = sink.share()
-            worker_loop(base, secret.clone(), config_home_dir.clone(), opts.mixed_port, move task_sink, cmd_inbox)
-        }
-        let live_traffic = fork {
-            let task_sink = sink.share()
-            live_worker(0u64, opts.controller_port, secret.clone(), move task_sink)
-        }
-        let live_logs = fork {
-            let task_sink = sink.share()
-            live_worker(1u64, opts.controller_port, secret.clone(), move task_sink)
-        }
-        let live_conns = fork {
-            let task_sink = sink.share()
-            live_worker(2u64, opts.controller_port, secret.clone(), move task_sink)
-        }
-        let control_path = "${paths.home}/control"
-        let g = run_gui(state, label.clone(), opts.tun, opts.mihomo.clone(), paths, control_path, paths.log.clone(), inbox, cmd_sink)
-        if g.open_failed {
-            gui_error = "cannot open the Vena GUI window (check display and Vulkan driver)"
-        } else {
-            rc = 0
-            switch_to = g.switch_to
-            refresh = g.refresh_to
-            edit = g.edit_to
-            import_url = g.import_url
-            import_path = g.import_path
-            import_name = g.import_name
-            sysproxy = g.sysproxy
-            tun_now = g.tun
-            tun_changed = g.tun_changed
-            notice = g.notice
-            remove_to = g.remove_to
-            reload_to = g.reload_to
-        }
-        std.sync.Channel.close(inbox)
-        std.sync.Channel.close(cmd_inbox)
-        scope_tok.cancel()
-        let _ = std.tasks.Task.join(move worker)
-        let _ = std.tasks.Task.join(move live_traffic)
-        let _ = std.tasks.Task.join(move live_logs)
-        let _ = std.tasks.Task.join(move live_conns)
-    }
-    std.sync.Sink.release(move cmd_sink)
-    std.sync.Channel.release(move cmd_inbox)
-    std.sync.Sink.release(move sink)
-    std.sync.Channel.release(move inbox)
-    if sysproxy {
-        match set_system_proxy(config_home_dir, false, opts.mixed_port) {
-            .Ok(_) => ()
-            .Err(e) => std.sys.Stdio.eprintln("vena: cannot disable system proxy: $e")
-        }
-    }
-    if gui_error.len() > 0 {
-        return .Err(gui_error)
-    }
-    if rc != 0 {
-        return .Err("Vena GUI closed unexpectedly")
-    }
-    .Ok(SessionOutcome {
-        switch_to: switch_to,
-        refresh: refresh,
-        edit: edit,
-        import_url: import_url,
-        import_path: import_path,
-        import_name: import_name,
-        tun: tun_now,
-        tun_changed: tun_changed,
-        notice: notice,
-        remove_to: remove_to,
-        reload_to: reload_to,
-    })
+    run_marrow_session(opts, paths, label, initial_notice, runtime_text)
 }
 
 fn signal_tray_quit(home: str) needs { std.sys.Fs } {
@@ -278,15 +154,14 @@ fn signal_tray_quit(home: str) needs { std.sys.Fs } {
 }
 
 fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
-    http.Client,
-    http.HostLookup,
-    tls.Tls,
     std.sys.Host,
     std.sys.Stdio,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Random,
+    std.sys.Dns,
+    std.sys.Threads,
     std.sys.TlsRoots,
     std.tasks.Tasks,
     std.os.Libc,
@@ -381,20 +256,8 @@ fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
             }
         }
         if outcome.tun_changed {
-            let previous = opts.tun
-            opts.tun = outcome.tun
-            if outcome.tun {
-                match check_tun_ready(opts.mihomo.clone()) {
-                    .Ok(()) => ()
-                    .Err(e) => {
-                        opts.tun = previous
-                        pending_notice = "TUN unavailable: ${e}"
-                        continue
-                    }
-                }
-            }
-            rollback_to = previous
-            rollback_tun = true
+            opts.tun = false
+            pending_notice = "TUN unavailable: Marrow TUN is not implemented yet"
             continue
         }
         if outcome.refresh.len() > 0 {
@@ -412,7 +275,7 @@ fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
         }
         if outcome.edit.len() > 0 {
             let eid = outcome.edit.clone()
-            match edit_profile(paths, eid.clone(), opts.mihomo.clone()) {
+            match edit_profile(paths, eid.clone(), "") {
                 .Ok(note) => {
                     std.sys.Stdio.eprintln("vena: $note")
                     notify("Vena", "Profile updated: $eid")
@@ -541,7 +404,7 @@ fn cmd_edit(opts: Options) -> std.Result<u8, str> needs { std.sys.Env, std.sys.P
     }
     let paths = make_paths(opts)
     let id = opts.positionals[1].clone()
-    let msg = match edit_profile(paths, id, opts.mihomo.clone()) {
+    let msg = match edit_profile(paths, id, "") {
         .Ok(m) => m
         .Err(e) => return .Err(e)
     }
@@ -567,7 +430,7 @@ fn cmd_validate(opts: Options) -> std.Result<u8, str> needs { std.sys.Process, s
     if !exists {
         return .Err("profile '$id' does not exist")
     }
-    let msg = match validate_profile(paths, path, opts.mihomo.clone()) {
+    let msg = match validate_profile(paths, path, "") {
         .Ok(m) => m
         .Err(e) => return .Err(e)
     }
@@ -702,12 +565,10 @@ fn cmd_rm(opts: Options) -> std.Result<u8, str> needs { std.sys.Fs, std.sys.Stdi
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
+        std.sys.Threads.Live,
         std.os.Libc,
         std.os.ExitCleanup,
         std.tasks.PoolTasks,
-        http.DnsLookup,
-        tls.Disabled,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         ui.WindowHost,
     } {
         let opts = parse_options()
@@ -726,7 +587,6 @@ pub fn main() -> u8 {
                 "validate" | "check" => cmd_validate(opts)
                 "proxy" => cmd_proxy(opts)
                 "shortcuts" => cmd_shortcuts(opts)
-                "tun-setup" => cmd_tun_setup(opts)
                 "rm" | "remove" => cmd_rm(opts)
                 _ => .Err("unknown command '$cmd' (try --help)")
             }

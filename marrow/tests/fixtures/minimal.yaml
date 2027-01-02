@@ -1,0 +1,26 @@
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+external-controller: 127.0.0.1:19090
+secret: test-secret
+
+proxies:
+  - name: "Example Trojan"
+    type: trojan
+    server: example.com
+    port: 443
+    password: example-password
+    sni: example.com
+
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "Example Trojan"
+      - DIRECT
+
+rules:
+  - DOMAIN-SUFFIX,example.com,PROXY
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - MATCH,PROXY

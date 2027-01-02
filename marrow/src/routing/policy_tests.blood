@@ -1,0 +1,68 @@
+namespace marrow
+
+fn policy_config() -> Config {
+    let cfg = Config {}
+    let g = ProxyGroupConfig {}
+    g.name = "PROXY".clone()
+    g.kind = "select".clone()
+    g.proxies = ["HK 01".clone(), "DIRECT".clone()]
+    cfg.proxy_groups = [g].to_vec()
+    let p = ProxyConfig {}
+    p.name = "HK 01".clone()
+    p.kind = "trojan".clone()
+    p.server = "hk.example".clone()
+    p.port = 443
+    cfg.proxies = [p].to_vec()
+    cfg.rules = [
+        "DOMAIN-SUFFIX,reject.test,REJECT".clone(),
+        "DOMAIN-SUFFIX,example.com,PROXY".clone(),
+        "MATCH,DIRECT".clone(),
+    ].to_vec()
+    cfg
+}
+
+test "protocol policy resolves direct reject and proxy" {
+    let cfg = policy_config()
+    let plan = build_route_plan(cfg)
+    let req1 = Request { host: "www.reject.test".clone(), dest_ip: "", port: 443, network: "tcp".clone() }
+    let d1 = resolve_route(plan, req1)
+    assert d1.action == "reject"
+    assert d1.target == "REJECT"
+    let req2 = Request { host: "www.example.com".clone(), dest_ip: "", port: 443, network: "tcp".clone() }
+    let d2 = resolve_route(plan, req2)
+    assert d2.action == "proxy"
+    assert d2.target == "HK 01"
+    let req3 = Request { host: "other.test".clone(), dest_ip: "", port: 443, network: "tcp".clone() }
+    let d3 = resolve_route(plan, req3)
+    assert d3.action == "direct"
+    assert d3.target == "DIRECT"
+}
+
+test "protocol policy follows group selection to direct" {
+    let cfg = policy_config()
+    let plan = build_route_plan(cfg)
+    let changed = RoutePlan { rules: plan.rules.clone(), groups: [GroupRoute { name: "PROXY".clone(), now: "DIRECT".clone() }].to_vec() }
+    let d = resolve_route(changed, Request { host: "www.example.com".clone(), dest_ip: "", port: 443, network: "tcp".clone() })
+    assert d.action == "direct"
+    let d2 = resolve_route(changed, Request { host: "www.reject.test".clone(), dest_ip: "", port: 443, network: "tcp".clone() })
+    assert d2.action == "reject"
+}
+
+test "protocol policy builds request from target" {
+    let r1 = request_for_target(Target { host: "1.2.3.4".clone(), port: 80 })
+    assert r1.dest_ip == "1.2.3.4"
+    let r2 = request_for_target(Target { host: "example.com".clone(), port: 443 })
+    assert r2.dest_ip == ""
+    assert r2.port == 443
+}
+
+test "route plan reads live group selection from core state" {
+    let state = core_state_from_config(move policy_config())
+    let plan1 = route_plan_from_state(state)
+    let d1 = resolve_route(plan1, Request { host: "www.example.com".clone(), dest_ip: "", port: 443, network: "tcp".clone() })
+    assert d1.action == "proxy"
+    let _ = core_select(mut state, "PROXY", "DIRECT")?
+    let plan2 = route_plan_from_state(state)
+    let d2 = resolve_route(plan2, Request { host: "www.example.com".clone(), dest_ip: "", port: 443, network: "tcp".clone() })
+    assert d2.action == "direct"
+}

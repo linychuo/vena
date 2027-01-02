@@ -1,0 +1,281 @@
+namespace vena
+
+fn marrow_groups(items: Vec<marrow.ProxyGroupView>) -> Vec<ProxyGroup> {
+    let out: Vec<ProxyGroup> = []
+    for i in 0..items.len() {
+        let src = items[i]
+        let g = ProxyGroup {}
+        g.name = src.name.clone()
+        g.kind = src.kind.clone()
+        g.now = src.now.clone()
+        g.nodes = src.all.len()
+        g.all = src.all.clone()
+        out.push(g)
+    }
+    out
+}
+
+fn marrow_connections(items: Vec<marrow.ConnectionView>) -> Vec<ConnectionRow> {
+    let out: Vec<ConnectionRow> = []
+    for i in 0..items.len() {
+        let src = items[i]
+        let c = ConnectionRow {}
+        c.id = src.id.clone()
+        c.host = src.host.clone()
+        c.dest_ip = src.dest_ip.clone()
+        c.port = src.port
+        c.network = src.network.clone()
+        c.rule = src.rule.clone()
+        c.rule_payload = src.rule_payload.clone()
+        c.chains = src.chains.clone()
+        c.upload = src.upload
+        c.download = src.download
+        out.push(c)
+    }
+    out
+}
+
+pub fn marrow_snapshot(core: marrow.CoreSnapshot) -> Snapshot {
+    let snap = Snapshot {}
+    snap.version = core.version.clone()
+    snap.mode = core.mode.clone()
+    snap.mixed_port = core.mixed_port
+    snap.allow_lan = core.allow_lan
+    snap.groups = marrow_groups(core.groups)
+    snap.total_proxies = core.total_proxies
+    snap.connections = marrow_connections(core.connections)
+    snap.active = core.active
+    snap.upload_total = core.upload_total
+    snap.download_total = core.download_total
+    snap
+}
+
+fn marrow_event_notice(ev: marrow.CoreEvent, sink: std.sync.Sink<Msg>) {
+    match ev {
+        marrow.CoreEvent.Notice(msg) => {
+            let _ = sink.send(Msg.Notice(msg.clone()))
+        }
+        marrow.CoreEvent.Failed(msg) => {
+            let _ = sink.send(Msg.Failed(msg.clone()))
+        }
+        marrow.CoreEvent.Snapshot(snap) => {
+            let _ = sink.send(Msg.Data(marrow_snapshot(snap)))
+        }
+        marrow.CoreEvent.Traffic { up, down } => {
+            let _ = sink.send(Msg.Traffic { up: up, down: down })
+        }
+        marrow.CoreEvent.Log(row) => {
+            let _ = sink.send(Msg.Log(LogRow { level: row.level.clone(), msg: row.msg.clone() }))
+        }
+    }
+}
+
+pub fn marrow_worker_loop(
+    shared: std.sync.Shared<std.sync.Mutex<marrow.CoreState>>,
+    config_home_dir: str,
+    mixed_port: u64,
+    move sink: std.sync.Sink<Msg>,
+    cmd_rx: std.sync.Channel<Command>,
+) needs {
+    std.tasks.Tasks,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Clock,
+    std.os.Libc,
+} {
+    defer std.sync.Sink.release(move sink)
+    let last_up: u64 = 0u64
+    let last_down: u64 = 0u64
+    let last_logs: u64 = 0u64
+    loop {
+        let core = std.sync.Shared.with_mutex<marrow.CoreState, marrow.CoreSnapshot>(shared, { mut s: marrow.CoreState =>
+            marrow.core_snapshot(s)
+        })
+        let rows = marrow_connections(core.connections)
+        let active = core.active
+        let upload_total = core.upload_total
+        let download_total = core.download_total
+        let logs_now = core.logs.len()
+        if logs_now < last_logs {
+            last_logs = 0u64
+        }
+        for i in last_logs..logs_now {
+            let l = core.logs[i]
+            match sink.send(Msg.Log(LogRow { level: l.level.clone(), msg: l.msg.clone() })) {
+                .Ok(()) => ()
+                .Err(_) => return ()
+            }
+        }
+        last_logs = logs_now
+        let vsnap = marrow_snapshot(core)
+        match sink.send(Msg.Data(vsnap)) {
+            .Ok(()) => ()
+            .Err(_) => return ()
+        }
+        match sink.send(Msg.Connections { rows: move rows, active: active, upload_total: upload_total, download_total: download_total }) {
+            .Ok(()) => ()
+            .Err(_) => return ()
+        }
+        let du = if upload_total >= last_up { upload_total - last_up } else { 0u64 }
+        let dd = if download_total >= last_down { download_total - last_down } else { 0u64 }
+        last_up = upload_total
+        last_down = download_total
+        match sink.send(Msg.Traffic { up: du, down: dd }) {
+            .Ok(()) => ()
+            .Err(_) => return ()
+        }
+        let cmd: Option<Command> = match cmd_rx.recv_timeout(1_000_000_000u64) {
+            .Ok(c) => .Some(c)
+            .Err(_) => .None
+        }
+        match cmd {
+            .Some(c) => match c {
+                Command.Select { group, node } => {
+                    let ev = marrow.apply_core_command(shared, marrow.CoreCommand.Select { group: group, node: node })
+                    marrow_event_notice(ev, sink)
+                }
+                Command.Delay { name } => {
+                    let ev = marrow.apply_core_command(shared, marrow.CoreCommand.Delay { name: name })
+                    marrow_event_notice(ev, sink)
+                }
+                Command.Disconnect { id } => {
+                    let ev = marrow.apply_core_command(shared, marrow.CoreCommand.Disconnect { id: id })
+                    marrow_event_notice(ev, sink)
+                }
+                Command.SetSystemProxy { enable } => {
+                    match set_system_proxy(config_home_dir.clone(), enable, mixed_port) {
+                        .Ok(msg) => {
+                            let _ = sink.send(Msg.ProxyState(enable))
+                            let _ = sink.send(Msg.Notice(msg.clone()))
+                        }
+                        .Err(e) => {
+                            let _ = sink.send(Msg.Notice("system proxy failed: ${e}"))
+                        }
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+pub fn run_marrow_session(opts: Options, paths: Paths, label: str, initial_notice: str, runtime_text: str) -> std.Result<SessionOutcome, str> needs {
+    std.sys.Host,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.Threads,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    std.os.Libc,
+    ui.WindowHost,
+} {
+    if opts.tun {
+        return .Err("marrow: TUN mode is not implemented yet; run with --core mihomo for TUN")
+    }
+    let core_cfg = match marrow.parse_config(runtime_text) {
+        .Ok(c) => c
+        .Err(e) => return .Err("marrow config: ${e.message}")
+    }
+    let report = marrow.validate_config(core_cfg)
+    if report.errors.len() > 0 {
+        return .Err("marrow config invalid: ${report.errors[0]}")
+    }
+    let core_state = marrow.core_state_from_config(move core_cfg)
+    let shared = std.sync.Shared.new_mutex<marrow.CoreState>(move core_state)
+    let profiles = match list_profiles(paths) {
+        .Ok(v) => v
+        .Err(_) => std.Vec.new<ProfileEntry>()
+    }
+    let config_home_dir = config_home()
+    let inbox = std.sync.Channel.new<Msg>(32)
+    let sink = inbox.sink()
+    let cmd_inbox = std.sync.Channel.new<Command>(16)
+    let cmd_sink = cmd_inbox.sink()
+    let state = AppState { profile: label.clone(), profiles: profiles, notice: initial_notice.clone() }
+    let rc: i32 = 1
+    let switch_to = ""
+    let refresh = ""
+    let edit = ""
+    let import_url = ""
+    let import_path = ""
+    let import_name = ""
+    let sysproxy = false
+    let tun_now = opts.tun
+    let tun_changed = false
+    let notice = ""
+    let remove_to = ""
+    let reload_to = ""
+    let gui_error = ""
+    scope {
+        let scope_tok = std.tasks.scope_token()
+        let server = fork {
+            let server_ref = std.sync.Shared.share(shared)
+            let _ = marrow.run_mixed_server(server_ref)
+        }
+        let worker = fork {
+            let task_sink = sink.share()
+            marrow_worker_loop(shared, config_home_dir.clone(), opts.mixed_port, move task_sink, cmd_inbox)
+        }
+        let control_path = "${paths.home}/control"
+        let g = run_gui(state, label.clone(), opts.tun, "", paths, control_path, paths.log.clone(), inbox, cmd_sink)
+        if g.open_failed {
+            gui_error = "cannot open the Vena GUI window (check display and Vulkan driver)"
+        } else {
+            rc = 0
+            switch_to = g.switch_to
+            refresh = g.refresh_to
+            edit = g.edit_to
+            import_url = g.import_url
+            import_path = g.import_path
+            import_name = g.import_name
+            sysproxy = g.sysproxy
+            tun_now = g.tun
+            tun_changed = g.tun_changed
+            notice = g.notice
+            remove_to = g.remove_to
+            reload_to = g.reload_to
+        }
+        std.sync.Channel.close(inbox)
+        std.sync.Channel.close(cmd_inbox)
+        let _ = marrow.apply_core_command(shared, marrow.CoreCommand.Stop)
+        scope_tok.cancel()
+        let _ = std.tasks.Task.join(move server)
+        let _ = std.tasks.Task.join(move worker)
+    }
+    std.sync.Sink.release(move cmd_sink)
+    std.sync.Channel.release(move cmd_inbox)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move inbox)
+    std.sync.Shared.release_mutex(move shared)
+    if sysproxy {
+        match set_system_proxy(config_home_dir, false, opts.mixed_port) {
+            .Ok(_) => ()
+            .Err(e) => std.sys.Stdio.eprintln("vena: cannot disable system proxy: $e")
+        }
+    }
+    if gui_error.len() > 0 {
+        return .Err(gui_error)
+    }
+    if rc != 0 {
+        return .Err("Vena GUI closed unexpectedly")
+    }
+    .Ok(SessionOutcome {
+        switch_to: switch_to,
+        refresh: refresh,
+        edit: edit,
+        import_url: import_url,
+        import_path: import_path,
+        import_name: import_name,
+        tun: tun_now,
+        tun_changed: tun_changed,
+        notice: notice,
+        remove_to: remove_to,
+        reload_to: reload_to,
+    })
+}

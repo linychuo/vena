@@ -1,0 +1,210 @@
+namespace marrow
+
+test "cli parses config, ports, secret and test flag" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["-f", "config.yaml", "-d", "/tmp/marrow", "--mixed-port", "17890", "--controller-port", "19091", "--secret", "abc", "-t"]
+        let opts = parse_cli_args(args)
+        assert opts.config == "config.yaml"
+        assert opts.home == "/tmp/marrow"
+        assert opts.mixed_port == 17890
+        assert opts.controller_port == 19091
+        assert opts.secret == "abc"
+        assert opts.test_only
+    }
+}
+
+test "parse minimal clash config" {
+    let input = """
+mixed-port: 7890
+allow-lan: true
+mode: rule
+log-level: debug
+external-controller: 0.0.0.0:9090
+secret: old-secret
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://dns.example/dns-query
+proxies:
+  - name: "HK 01"
+    type: trojan
+    server: hk.example.com
+    port: 443
+    password: pass
+    sni: hk.example.com
+  - name: "JP SS"
+    type: ss
+    server: jp.example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "HK 01"
+      - "JP SS"
+      - DIRECT
+rules:
+  - DOMAIN-SUFFIX,example.com,PROXY
+  - MATCH,DIRECT
+"""
+    let cfg = parse_config(input)?
+    assert cfg.mixed_port == 7890
+    assert cfg.allow_lan
+    assert cfg.mode == "rule"
+    assert cfg.log_level == "debug"
+    assert cfg.api.external_controller == "0.0.0.0:9090"
+    assert cfg.api.secret == "old-secret"
+    assert cfg.dns.enable
+    assert cfg.dns.listen == "127.0.0.1:1053"
+    assert cfg.dns.nameserver.len() == 1
+    assert cfg.proxies.len() == 2
+    assert cfg.proxies[0].name == "HK 01"
+    assert cfg.proxies[0].kind == "trojan"
+    assert cfg.proxies[0].port == 443
+    assert cfg.proxies[0].password == "pass"
+    assert cfg.proxies[1].name == "JP SS"
+    assert cfg.proxies[1].cipher == "aes-128-gcm"
+    assert cfg.proxy_groups.len() == 1
+    assert cfg.proxy_groups[0].name == "PROXY"
+    assert cfg.proxy_groups[0].proxies.len() == 3
+    assert cfg.rules.len() == 2
+    assert cfg.rules[0] == "DOMAIN-SUFFIX,example.com,PROXY"
+}
+
+test "parse wireguard style optional fields and ws opts" {
+    let input = """
+proxies:
+  - name: "WS"
+    type: vmess
+    server: ws.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    alterId: 0
+    tls: true
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        Host: cdn.example.com
+    reality-opts:
+      public-key: pub
+      short-id: abcd
+"""
+    let cfg = parse_config(input)?
+    assert cfg.proxies.len() == 1
+    let p = cfg.proxies[0]
+    assert p.uuid == "11111111-1111-1111-1111-111111111111"
+    assert p.tls
+    assert p.network == "ws"
+    assert p.ws_path == "/ws"
+    assert p.ws_host == "cdn.example.com"
+    assert p.reality
+    assert p.reality_public_key == "pub"
+    assert p.reality_short_id == "abcd"
+}
+
+test "validate catches duplicate names and invalid port" {
+    let input = """
+mixed-port: 70000
+proxies:
+  - name: "A"
+    type: trojan
+    server: a.example
+    port: 443
+  - name: "A"
+    type: trojan
+    server: b.example
+    port: 443
+rules:
+  - MATCH,DIRECT
+"""
+    let cfg = parse_config(input)?
+    let report = validate_config(cfg)
+    assert report.errors.len() >= 2
+}
+
+test "validate warns unsupported proxy and unknown group member" {
+    let input = """
+proxies:
+  - name: "N"
+    type: hysteria
+    server: a.example
+    port: 443
+proxy-groups:
+  - name: "G"
+    type: select
+    proxies:
+      - "N"
+      - MISSING
+rules:
+  - MATCH,G
+"""
+    let cfg = parse_config(input)?
+    let report = validate_config(cfg)
+    assert report.errors.len() == 0
+    assert report.warnings.len() >= 2
+}
+
+test "runtime patch enforces loopback and explicit secret" {
+    provide { std.sys.Host } {
+        let input = """
+mixed-port: 7890
+allow-lan: true
+bind-address: '*'
+external-controller: 0.0.0.0:9090
+secret: old
+rules:
+  - MATCH,DIRECT
+"""
+        let cfg = parse_config(input)?
+        let patch = RuntimePatch {
+            mixed_port: 17890,
+            controller_port: 19091,
+            secret: "new-secret",
+            log_level: "warning",
+        }
+        let out = apply_runtime_config(cfg, patch)?
+        assert out.mixed_port == 17890
+        assert !out.allow_lan
+        assert out.bind_address == "127.0.0.1"
+        assert out.api.external_controller == "127.0.0.1:19091"
+        assert out.api.secret == "new-secret"
+        assert out.log_level == "warning"
+        assert out.port == 0
+        assert out.socks_port == 0
+    }
+}
+
+test "invalid yaml fails cleanly" {
+    let r = parse_config("mixed-port: [unclosed")
+    assert r.is_err()
+    let r2 = parse_config("- just\n- a list\n")
+    assert r2.is_err()
+}
+
+test "parse quoted port and top-level hosts" {
+    let input = """
+mixed-port: 7890
+proxies:
+  - name: "T"
+    type: trojan
+    server: a.example.com
+    port: "32501"
+hosts:
+  "a.example.com": "b.example.com"
+rules:
+  - MATCH,DIRECT
+"""
+    let cfg = parse_config(input)?
+    assert cfg.proxies.len() == 1
+    assert cfg.proxies[0].port == 32501
+    assert cfg.hosts.len() == 1
+    assert cfg.hosts[0].domain == "a.example.com"
+    assert cfg.hosts[0].target == "b.example.com"
+    let rewritten = rewrite_host(cfg, "A.EXAMPLE.COM")
+    assert rewritten == "b.example.com"
+}

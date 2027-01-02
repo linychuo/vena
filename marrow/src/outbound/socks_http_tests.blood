@@ -1,0 +1,45 @@
+namespace marrow
+
+test "socks5 request builders" {
+    let g0 = build_socks5_greeting(false)
+    assert g0.len() == 3 && g0[2] == 0u8
+    let g1 = build_socks5_greeting(true)
+    assert g1.len() == 3 && g1[2] == 2u8
+    let auth = build_socks5_auth("user", "pass")?
+    assert auth.len() == 11
+    assert auth[0] == 1u8
+    assert auth[1] == 4u8
+    assert auth[6] == 4u8
+    let req = build_socks5_connect("example.com", 443)?
+    assert req[0] == 5u8 && req[1] == 1u8 && req[3] == 3u8
+    assert req[4] == 11u8
+    assert req[req.len() - 2] == 1u8
+    assert req[req.len() - 1] == 187u8
+    assert build_socks5_connect("example.com", 70000).is_err()
+}
+
+test "socks5 reply parsers" {
+    let m = match parse_socks5_method([5u8, 0u8].to_vec()) {
+        .Ok(v) => v
+        .Err(_) => 255u8
+    }
+    assert m == 0u8
+    assert parse_socks5_method([4u8, 0u8].to_vec()).is_err()
+    assert parse_socks5_auth_reply([1u8, 0u8].to_vec())
+    assert !parse_socks5_auth_reply([1u8, 1u8].to_vec())
+    assert parse_socks5_connect_status([5u8, 0u8].to_vec())
+    assert !parse_socks5_connect_status([5u8, 5u8].to_vec())
+}
+
+test "http connect request and response parser" {
+    let req = build_http_connect_request("example.com", 443, "user", "pass")
+    assert std.text.contains(req, "CONNECT example.com:443 HTTP/1.1\r\n")
+    assert std.text.contains(req, "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n")
+    let no_auth = build_http_connect_request("example.com", 443, "", "")
+    assert !std.text.contains(no_auth, "Proxy-Authorization")
+    let v6 = build_http_connect_request("2001:db8::1", 8443, "", "")
+    assert std.text.contains(v6, "CONNECT [2001:db8::1]:8443 HTTP/1.1")
+    assert parse_http_connect_response("HTTP/1.1 200 Connection Established\r\n\r\n")
+    assert !parse_http_connect_response("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+    assert !parse_http_connect_response("garbage")
+}

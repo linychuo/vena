@@ -1,0 +1,306 @@
+namespace marrow
+
+pub struct Request {
+    pub host: str = ""
+    pub dest_ip: str = ""
+    pub port: u64 = 0
+    pub network: str = "tcp"
+    pub process: str = ""
+}
+
+pub struct ParsedRule {
+    pub kind: str = ""
+    pub payload: str = ""
+    pub target: str = ""
+    pub no_resolve: bool = false
+}
+
+pub struct RuleMatch {
+    pub matched: bool = false
+    pub rule_type: str = ""
+    pub payload: str = ""
+    pub target: str = ""
+    pub index: u64 = 0
+    pub no_resolve: bool = false
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_upper(b) {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_rule(text: str) -> Option<ParsedRule> {
+    let trimmed = std.text.trim(text)
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let parts = std.text.split(trimmed, ",")
+    if parts.len() < 2 {
+        return .None
+    }
+    let kind = std.text.trim(parts[0].clone())
+    if kind.len() == 0 {
+        return .None
+    }
+    let rule = ParsedRule {}
+    rule.kind = ascii_lower(kind)
+    if rule.kind == "match" {
+        rule.payload = ""
+        rule.target = std.text.trim(parts[1].clone())
+        return .Some(rule)
+    }
+    if parts.len() < 3 {
+        return .None
+    }
+    rule.payload = std.text.trim(parts[1].clone())
+    rule.target = std.text.trim(parts[2].clone())
+    for i in 3..parts.len() {
+        let extra = ascii_lower(std.text.trim(parts[i].clone()))
+        if extra == "no-resolve" {
+            rule.no_resolve = true
+        }
+    }
+    .Some(rule)
+}
+
+fn parse_ipv4(s: str) -> Option<u64> {
+    let parts = std.text.split(std.text.trim(s), ".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let out: u64 = 0
+    for i in 0..4 {
+        let n = std.num.parse_u64(parts[i]) ?? 999
+        if n > 255 {
+            return .None
+        }
+        out = (out << 8u64) | n
+    }
+    .Some(out)
+}
+
+fn ipv4_cidr_match(host_ip: str, cidr: str) -> bool {
+    let parts = std.text.split(std.text.trim(cidr), "/")
+    if parts.len() != 2 {
+        return false
+    }
+    let net = match parse_ipv4(parts[0]) {
+        .Some(v) => v
+        .None => return false
+    }
+    let prefix = std.num.parse_u64(parts[1]) ?? 999
+    if prefix > 32 {
+        return false
+    }
+    let addr = match parse_ipv4(host_ip) {
+        .Some(v) => v
+        .None => return false
+    }
+    if prefix == 0 {
+        return true
+    }
+    let mask: u64 = ((1u64 << prefix) - 1u64) << (32u64 - prefix)
+    (addr & mask) == (net & mask)
+}
+
+fn domain_suffix_match(host: str, suffix: str) -> bool {
+    let h = ascii_lower(std.text.trim(host))
+    let s = ascii_lower(std.text.trim(suffix))
+    if h.len() == 0 || s.len() == 0 {
+        return false
+    }
+    if h == s {
+        return true
+    }
+    if s.len() > h.len() {
+        return false
+    }
+    let start = h.len() - s.len()
+    if h[start..h.len()] != s {
+        return false
+    }
+    start > 0 && h.byte(start - 1) == '.'
+}
+
+fn parse_hex_u16(part: str) -> Option<u16> {
+    if part.len() == 0 || part.len() > 4 {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        v = (v << 4u64) | d
+    }
+    .Some(v.to_u16())
+}
+
+fn parse_ipv6(s: str) -> Option<[u8; 16]> {
+    let text = std.text.trim(s)
+    if text.len() == 0 || std.text.contains(text, "%") {
+        return .None
+    }
+    let double_colon = try {
+        std.text.find(text, "::")?
+        true
+    } catch {
+        _ => false
+    }
+    let head_text = ""
+    let tail_text = ""
+    if double_colon {
+        let at = try { std.text.find(text, "::")? } catch { _ => 0u64 }
+        head_text = text[0..at].clone()
+        tail_text = text[at + 2u64..text.len()].clone()
+    } else {
+        head_text = text.clone()
+    }
+    let head_groups: Vec<str> = if head_text.len() > 0 { std.text.split(head_text, ":") } else { [] }
+    let tail_groups: Vec<str> = if tail_text.len() > 0 { std.text.split(tail_text, ":") } else { [] }
+    if !double_colon && head_groups.len() != 8 {
+        return .None
+    }
+    if double_colon && head_groups.len() + tail_groups.len() > 7 {
+        return .None
+    }
+    let words: Vec<u16> = []
+    for i in 0..head_groups.len() {
+        let part = head_groups[i]
+        if part.len() == 0 || part.len() > 4 {
+            return .None
+        }
+        if std.text.contains(part, ".") {
+            return .None
+        }
+        let v = match parse_hex_u16(part) {
+            .Some(x) => x
+            .None => return .None
+        }
+        words.push(v)
+    }
+    if double_colon {
+        let missing = 8u64 - words.len() - tail_groups.len()
+        for i in 0..missing {
+            words.push(0u16)
+        }
+    }
+    for i in 0..tail_groups.len() {
+        let part = tail_groups[i]
+        if part.len() == 0 || part.len() > 4 || std.text.contains(part, ".") {
+            return .None
+        }
+        let v = match parse_hex_u16(part) {
+            .Some(x) => x
+            .None => return .None
+        }
+        words.push(v)
+    }
+    if words.len() != 8 {
+        return .None
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..8 {
+        out[i * 2u64] = (words[i] >> 8u8).to_u8()
+        out[i * 2u64 + 1u64] = (words[i] & 255u16).to_u8()
+    }
+    .Some(out)
+}
+
+fn ipv6_cidr_match(host_ip: str, cidr: str) -> bool {
+    let parts = std.text.split(std.text.trim(cidr), "/")
+    if parts.len() != 2 {
+        return false
+    }
+    let net = match parse_ipv6(parts[0]) {
+        .Some(v) => v
+        .None => return false
+    }
+    let prefix = std.num.parse_u64(parts[1]) ?? 999
+    if prefix > 128 {
+        return false
+    }
+    let addr = match parse_ipv6(host_ip) {
+        .Some(v) => v
+        .None => return false
+    }
+    let full = prefix / 8u64
+    let rem = prefix % 8u64
+    for i in 0..full {
+        if addr[i] != net[i] {
+            return false
+        }
+    }
+    if rem > 0 && full < 16u64 {
+        let mask = (255u16 << (8u8 - rem.to_u8())) & 255u16
+        if (addr[full].to_u16() & mask) != (net[full].to_u16() & mask) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn rule_matches(rule: ParsedRule, req: Request) -> bool {
+    let host = ascii_lower(std.text.trim(req.host))
+    let kind = rule.kind
+    if kind == "match" || kind == "final" {
+        return true
+    }
+    if kind == "domain" {
+        return host == ascii_lower(std.text.trim(rule.payload))
+    }
+    if kind == "domain-suffix" {
+        return domain_suffix_match(req.host, rule.payload)
+    }
+    if kind == "domain-keyword" {
+        let needle = ascii_lower(std.text.trim(rule.payload))
+        return needle.len() > 0 && std.text.contains(host, needle)
+    }
+    if kind == "ip-cidr" {
+        return ipv4_cidr_match(req.dest_ip, rule.payload)
+    }
+    if kind == "ip-cidr6" {
+        return ipv6_cidr_match(req.dest_ip, rule.payload)
+    }
+    if kind == "process-name" {
+        let name = ascii_lower(std.text.trim(req.process))
+        let want = ascii_lower(std.text.trim(rule.payload))
+        return name.len() > 0 && (name == want || std.text.contains(name, want))
+    }
+    false
+}
+
+pub fn evaluate_rules(rules: Vec<str>, req: Request) -> RuleMatch {
+    let out = RuleMatch {}
+    for i in 0..rules.len() {
+        let parsed = match parse_rule(rules[i]) {
+            .Some(r) => r
+            .None => continue
+        }
+        if rule_matches(parsed, req) {
+            out.matched = true
+            out.rule_type = parsed.kind.clone()
+            out.payload = parsed.payload.clone()
+            out.target = parsed.target.clone()
+            out.index = i
+            out.no_resolve = parsed.no_resolve
+            return out
+        }
+    }
+    out
+}

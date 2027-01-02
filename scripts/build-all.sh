@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds Vena end-to-end on Linux: sysroot wrapper, tray helper, mihomo, binary.
+# Builds Vena end-to-end on Linux: sysroot wrapper, tray helper, binary.
 # Environment overrides:
 #   BLOOD        blood compiler binary (default: blood on PATH or ~/.local/blood/blood)
 #   BLOOD_CC     compiler wrapper (default: $VENA_SYSROOT/bin/wgpu-clang)
@@ -25,9 +25,6 @@ if [ ! -x "$PREFIX/bin/wgpu-clang" ]; then
 fi
 if [ ! -x "$ROOT/bin/vena-tray" ]; then
     "$ROOT/scripts/build-tray.sh"
-fi
-if [ ! -x "$ROOT/bin/mihomo" ]; then
-    "$ROOT/scripts/get-mihomo.sh"
 fi
 
 export BLOOD_CC="${BLOOD_CC:-$PREFIX/bin/wgpu-clang}"

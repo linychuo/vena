@@ -1,0 +1,391 @@
+namespace marrow
+
+fn bytes_as_str(buf: std.bytes.Bytes) -> Option<str> {
+    let s = try {
+        std.text.from_utf8_slice(buf.view_of())?
+    } catch {
+        _ => return .None
+    }
+    .Some(s)
+}
+
+fn read_http_header(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> std.Result<HttpConnect, MarrowError> needs { std.sys.Net } {
+    loop {
+        match bytes_as_str(buf) {
+            .Some(s) => {
+                let complete = try {
+                    std.text.find(s, "\r\n\r\n")?
+                    true
+                } catch {
+                    _ => false
+                }
+                if complete {
+                    return parse_http_connect(s)
+                }
+            }
+            .None => ()
+        }
+        if buf.len() >= 65536 {
+            return .Err(MarrowError { message: "HTTP header is too large" })
+        }
+        let n = try {
+            std.sys.Net.recv(fd, mut buf)?
+        } catch {
+            _ => return .Err(MarrowError { message: "failed to read HTTP header" })
+        }
+        if n == 0 {
+            return .Err(MarrowError { message: "client closed before HTTP header completed" })
+        }
+    }
+}
+
+fn read_socks_greeting(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> std.Result<SocksGreeting, MarrowError> needs { std.sys.Net } {
+    loop {
+        let raw = buf.view_of()
+        if raw.len() >= 2 {
+            let n = raw[1].to_u64()
+            if raw.len() >= 2 + n {
+                return parse_socks_greeting(raw)
+            }
+        }
+        if buf.len() >= 512 {
+            return .Err(MarrowError { message: "SOCKS5 greeting is too large" })
+        }
+        let n = try {
+            std.sys.Net.recv(fd, mut buf)?
+        } catch {
+            _ => return .Err(MarrowError { message: "failed to read SOCKS5 greeting" })
+        }
+        if n == 0 {
+            return .Err(MarrowError { message: "client closed before SOCKS5 greeting completed" })
+        }
+    }
+}
+
+fn read_socks_request(fd: std.os.Fd) -> std.Result<SocksRequest, MarrowError> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    loop {
+        let raw = buf.view_of()
+        if raw.len() >= 4 {
+            let atyp = raw[3]
+            let need: u64 = if atyp == 1u8 {
+                10u64
+            } else if atyp == 3u8 {
+                if raw.len() >= 5 {
+                    5u64 + raw[4].to_u64() + 2u64
+                } else {
+                    0u64
+                }
+            } else if atyp == 4u8 {
+                22u64
+            } else {
+                4u64
+            }
+            if need > 0 && raw.len() >= need {
+                return parse_socks_request(raw)
+            }
+        }
+        if buf.len() >= 4096 {
+            return .Err(MarrowError { message: "SOCKS5 request is too large" })
+        }
+        let n = try {
+            std.sys.Net.recv(fd, mut buf)?
+        } catch {
+            _ => return .Err(MarrowError { message: "failed to read SOCKS5 request" })
+        }
+        if n == 0 {
+            return .Err(MarrowError { message: "client closed before SOCKS5 request completed" })
+        }
+    }
+}
+
+fn send_bytes(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    return try {
+        std.sys.Net.send(fd, data)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+fn close_remote(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub struct ConnectionJob {
+    pub raw_fd: i32 = -1
+    pub id: str = ""
+    pub state: std.sync.Shared<std.sync.Mutex<CoreState>>
+}
+
+fn state_plan_now(state: std.sync.Shared<std.sync.Mutex<CoreState>>) -> RoutePlan {
+    std.sync.Shared.with_mutex<CoreState, RoutePlan>(state, { mut s: CoreState => route_plan_from_state(s) })
+}
+
+fn state_add_connection(state: std.sync.Shared<std.sync.Mutex<CoreState>>, id: str, target: Target, decision: RouteDecision) {
+    std.sync.Shared.with_mutex<CoreState, ()>(state, { mut s: CoreState =>
+        {
+            let c = ConnectionView {}
+            c.id = id.clone()
+            c.host = target.host.clone()
+            c.port = target.port
+            c.network = "tcp".clone()
+            c.rule = decision.rule_type.clone()
+            c.rule_payload = decision.payload.clone()
+            s.connections.push(move c)
+        }
+    })
+}
+
+fn state_remove_connection(state: std.sync.Shared<std.sync.Mutex<CoreState>>, id: str) {
+    std.sync.Shared.with_mutex<CoreState, ()>(state, { mut s: CoreState =>
+        let _ = core_disconnect(mut s, id)
+    })
+}
+
+fn state_rewrite_target(state: std.sync.Shared<std.sync.Mutex<CoreState>>, target: Target) -> Target {
+    let host = std.sync.Shared.with_mutex<CoreState, str>(state, { mut s: CoreState =>
+        rewrite_host(s.config, target.host)
+    })
+    let out = Target {}
+    out.host = host
+    out.port = target.port
+    out
+}
+
+fn state_lookup_outbound(state: std.sync.Shared<std.sync.Mutex<CoreState>>, name: str) -> Option<OutboundSpec> {
+    std.sync.Shared.with_mutex<CoreState, Option<OutboundSpec>>(state, { mut s: CoreState => lookup_outbound(s, name) })
+}
+
+fn dial_route_target(state: std.sync.Shared<std.sync.Mutex<CoreState>>, decision: RouteDecision, target: Target) -> std.Result<std.os.Fd, MarrowError> needs {
+    std.sys.Dns,
+    std.sys.Net,
+    std.os.Libc,
+} {
+    if decision.action == "direct" {
+        let rt = state_rewrite_target(state, target)
+        return dial_direct(rt.host, rt.port)
+    }
+    if decision.action == "proxy" {
+        match state_lookup_outbound(state, decision.target) {
+            .Some(spec) => return dial_outbound(spec, target)
+            .None => return .Err(MarrowError { message: "unknown outbound '${decision.target}'" })
+        }
+    }
+    .Err(MarrowError { message: "unsupported route action '${decision.action}'" })
+}
+
+/// Handles one accepted mixed-protocol connection using the configured route plan.
+/// `job.raw_fd` is an owned OS descriptor and is closed before this returns.
+pub fn handle_mixed_direct(move job: ConnectionJob) needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.TlsRoots,
+    std.os.Libc,
+} {
+    provide { tls.Unaudited } {
+        let client = std.os.from_raw(job.raw_fd)
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sync.Shared.release_mutex(move job.state)
+        let first = std.bytes.Bytes.with_capacity(1024)
+        let n = try {
+            std.sys.Net.recv(client, mut first)?
+        } catch {
+            _ => return ()
+        }
+        if n == 0 || first.len() == 0 {
+            return ()
+        }
+        let is_socks = first.view_of()[0] == 5u8
+        if is_socks {
+            let _ = handle_socks_direct(client, mut first, job.state, job.id)
+        } else {
+            let _ = handle_http_direct(client, mut first, job.state, job.id)
+        }
+    }
+}
+
+fn handle_http_direct(client: std.os.Fd, mut first: std.bytes.Bytes, state: std.sync.Shared<std.sync.Mutex<CoreState>>, id: str) -> std.Result<(), MarrowError> needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.TlsRoots,
+    tls.Tls,
+    std.os.Libc,
+} {
+    let req = read_http_header(client, mut first)?
+    let target = req.target
+    let plan = state_plan_now(state)
+    let decision = resolve_route(plan, request_for_target(target))
+    if decision.action == "reject" {
+        let _ = send_bytes(client, std.bytes.of_str(http_forbidden()))
+        return .Ok(())
+    }
+    if decision.action == "proxy" {
+        match state_lookup_outbound(state, decision.target) {
+            .Some(spec) => {
+                if spec.kind == "ss" || spec.kind == "shadowsocks" {
+                    let dial_target = state_rewrite_target(state, target)
+                    let tunnel = match open_shadowsocks_tunnel(spec, dial_target) {
+                        .Ok(t) => t
+                        .Err(e) => {
+                            let _ = send_bytes(client, std.bytes.of_str(http_bad_gateway()))
+                            return .Err(e)
+                        }
+                    }
+                    if !send_bytes(client, std.bytes.of_str(http_connect_ok())) {
+                        close_shadowsocks_tunnel(move tunnel)
+                        return .Err(MarrowError { message: "failed to send HTTP CONNECT response" })
+                    }
+                    let client_raw = std.os.Fd.borrow(client).raw_fd()
+                    state_add_connection(state, id, target, decision)
+                    relay_shadowsocks(client_raw, move tunnel, state, id)
+                    state_remove_connection(state, id)
+                    return .Ok(())
+                }
+                if spec.kind == "trojan" {
+                    let dial_target = state_rewrite_target(state, target)
+                    let stream = match open_trojan_tunnel(spec, dial_target) {
+                        .Ok(s) => s
+                        .Err(e) => {
+                            let _ = send_bytes(client, std.bytes.of_str(http_bad_gateway()))
+                            return .Err(e)
+                        }
+                    }
+                    if !send_bytes(client, std.bytes.of_str(http_connect_ok())) {
+                        stream.close()
+                        return .Err(MarrowError { message: "failed to send HTTP CONNECT response" })
+                    }
+                    let client_raw = std.os.Fd.borrow(client).raw_fd()
+                    state_add_connection(state, id, target, decision)
+                    relay_trojan(client_raw, stream, state, id)
+                    state_remove_connection(state, id)
+                    return .Ok(())
+                }
+            }
+            .None => ()
+        }
+    }
+    let remote = match dial_route_target(state, decision, target) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            let _ = send_bytes(client, std.bytes.of_str(http_bad_gateway()))
+            return .Err(e)
+        }
+    }
+    let remote_raw = std.os.into_raw(move remote)
+    if !send_bytes(client, std.bytes.of_str(http_connect_ok())) {
+        let f = std.os.from_raw(remote_raw)
+        close_remote(move f)
+        return .Err(MarrowError { message: "failed to send HTTP CONNECT response" })
+    }
+    let client_raw = std.os.Fd.borrow(client).raw_fd()
+    state_add_connection(state, id, target, decision)
+    relay_raw(client_raw, remote_raw, state, id)
+    state_remove_connection(state, id)
+    let f = std.os.from_raw(remote_raw)
+    close_remote(move f)
+    .Ok(())
+}
+
+fn handle_socks_direct(client: std.os.Fd, mut first: std.bytes.Bytes, state: std.sync.Shared<std.sync.Mutex<CoreState>>, id: str) -> std.Result<(), MarrowError> needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.TlsRoots,
+    tls.Tls,
+    std.os.Libc,
+} {
+    let greeting = read_socks_greeting(client, mut first)?
+    let no_auth = greeting.methods.contains(0u8)
+    if !no_auth {
+        let _ = send_bytes(client, socks_method_reply(255u8).view_of())
+        return .Err(MarrowError { message: "SOCKS5 client requires unsupported authentication" })
+    }
+    if !send_bytes(client, socks_method_reply(0u8).view_of()) {
+        return .Err(MarrowError { message: "failed to send SOCKS5 method reply" })
+    }
+    let req = read_socks_request(client)?
+    if req.cmd != 1u8 {
+        let _ = send_bytes(client, socks_reply_error(7u8).view_of())
+        return .Err(MarrowError { message: "only SOCKS5 CONNECT is implemented" })
+    }
+    let plan = state_plan_now(state)
+    let decision = resolve_route(plan, request_for_target(req.target))
+    if decision.action == "reject" {
+        let _ = send_bytes(client, socks_reply_error(2u8).view_of())
+        return .Ok(())
+    }
+    if decision.action == "proxy" {
+        match state_lookup_outbound(state, decision.target) {
+            .Some(spec) => {
+                if spec.kind == "ss" || spec.kind == "shadowsocks" {
+                    let dial_target = state_rewrite_target(state, req.target)
+                    let tunnel = match open_shadowsocks_tunnel(spec, dial_target) {
+                        .Ok(t) => t
+                        .Err(e) => {
+                            let _ = send_bytes(client, socks_reply_error(1u8).view_of())
+                            return .Err(e)
+                        }
+                    }
+                    if !send_bytes(client, socks_reply_success().view_of()) {
+                        close_shadowsocks_tunnel(move tunnel)
+                        return .Err(MarrowError { message: "failed to send SOCKS5 reply" })
+                    }
+                    let client_raw = std.os.Fd.borrow(client).raw_fd()
+                    state_add_connection(state, id, req.target, decision)
+                    relay_shadowsocks(client_raw, move tunnel, state, id)
+                    state_remove_connection(state, id)
+                    return .Ok(())
+                }
+                if spec.kind == "trojan" {
+                    let dial_target = state_rewrite_target(state, req.target)
+                    let stream = match open_trojan_tunnel(spec, dial_target) {
+                        .Ok(s) => s
+                        .Err(e) => {
+                            let _ = send_bytes(client, socks_reply_error(1u8).view_of())
+                            return .Err(e)
+                        }
+                    }
+                    if !send_bytes(client, socks_reply_success().view_of()) {
+                        stream.close()
+                        return .Err(MarrowError { message: "failed to send SOCKS5 reply" })
+                    }
+                    let client_raw = std.os.Fd.borrow(client).raw_fd()
+                    state_add_connection(state, id, req.target, decision)
+                    relay_trojan(client_raw, stream, state, id)
+                    state_remove_connection(state, id)
+                    return .Ok(())
+                }
+            }
+            .None => ()
+        }
+    }
+    let remote = match dial_route_target(state, decision, req.target) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            let _ = send_bytes(client, socks_reply_error(1u8).view_of())
+            return .Err(e)
+        }
+    }
+    let remote_raw = std.os.into_raw(move remote)
+    if !send_bytes(client, socks_reply_success().view_of()) {
+        let f = std.os.from_raw(remote_raw)
+        close_remote(move f)
+        return .Err(MarrowError { message: "failed to send SOCKS5 reply" })
+    }
+    let client_raw = std.os.Fd.borrow(client).raw_fd()
+    state_add_connection(state, id, req.target, decision)
+    relay_raw(client_raw, remote_raw, state, id)
+    state_remove_connection(state, id)
+    let f = std.os.from_raw(remote_raw)
+    close_remote(move f)
+    .Ok(())
+}

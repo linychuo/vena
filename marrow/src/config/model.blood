@@ -1,0 +1,94 @@
+namespace marrow
+
+pub struct MarrowError {
+    pub message: str
+}
+
+pub struct ApiConfig {
+    pub external_controller: str = "127.0.0.1:19090"
+    pub secret: str = ""
+}
+
+pub struct DnsConfig {
+    pub enable: bool = false
+    pub listen: str = ""
+    pub ipv6: bool = false
+    pub enhanced_mode: str = "fake-ip"
+    pub fake_ip_range: str = ""
+    pub default_nameserver: Vec<str> = []
+    pub nameserver: Vec<str> = []
+    pub fake_ip_filter: Vec<str> = []
+}
+
+pub struct ProxyConfig {
+    pub name: str = ""
+    pub kind: str = ""
+    pub server: str = ""
+    pub port: u64 = 0
+    pub uuid: str = ""
+    pub password: str = ""
+    pub cipher: str = ""
+    pub username: str = ""
+    pub udp: bool = false
+    pub tls: bool = false
+    pub sni: str = ""
+    pub alpn: Vec<str> = []
+    pub network: str = ""
+    pub flow: str = ""
+    pub client_fp: str = ""
+    pub reality: bool = false
+    pub reality_public_key: str = ""
+    pub reality_short_id: str = ""
+    pub skip_cert_verify: bool = false
+    pub ws_path: str = ""
+    pub ws_host: str = ""
+    pub alter_id: u64 = 0
+    pub dialer_proxy: str = ""
+}
+
+pub struct ProxyGroupConfig {
+    pub name: str = ""
+    pub kind: str = "select"
+    pub proxies: Vec<str> = []
+    pub url: str = ""
+    pub interval: u64 = 0
+    pub timeout: u64 = 0
+    pub tolerance: u64 = 0
+    pub strategy: str = ""
+}
+
+pub struct HostOverride {
+    pub domain: str = ""
+    pub target: str = ""
+}
+
+pub struct Config {
+    pub mixed_port: u64 = 7890
+    pub port: u64 = 0
+    pub socks_port: u64 = 0
+    pub redir_port: u64 = 0
+    pub tproxy_port: u64 = 0
+    pub allow_lan: bool = false
+    pub bind_address: str = "127.0.0.1"
+    pub mode: str = "rule"
+    pub log_level: str = "info"
+    pub ipv6: bool = false
+    pub api: ApiConfig = ApiConfig {}
+    pub dns: DnsConfig = DnsConfig {}
+    pub proxies: Vec<ProxyConfig> = []
+    pub hosts: Vec<HostOverride> = []
+    pub proxy_groups: Vec<ProxyGroupConfig> = []
+    pub rules: Vec<str> = []
+}
+
+pub struct RuntimePatch {
+    pub mixed_port: u64 = 7890
+    pub controller_port: u64 = 19090
+    pub secret: str = ""
+    pub log_level: str = ""
+}
+
+pub struct ValidationReport {
+    pub errors: Vec<str> = []
+    pub warnings: Vec<str> = []
+}

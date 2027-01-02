@@ -1,0 +1,210 @@
+namespace marrow
+
+pub fn shadowsocks_key_len(cipher: str) -> Option<u64> {
+    match cipher {
+        "aes-128-gcm" => .Some(16u64)
+        "aes-256-gcm" | "chacha20-ietf-poly1305" => .Some(32u64)
+        _ => .None
+    }
+}
+
+pub fn shadowsocks_salt_len(cipher: str) -> Option<u64> {
+    shadowsocks_key_len(cipher)
+}
+
+pub fn evp_bytes_to_key(password: str, key_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let prev: Vec<u8> = []
+    let pw = std.bytes.of_str(password)
+    let rounds: u64 = 0
+    while out.len() < key_len && rounds < 16 {
+        let input = std.bytes.Bytes.with_capacity(prev.len() + pw.len())
+        input.push_bytes(prev.view_of())
+        input.push_bytes(pw.view_of())
+        let digest = std.crypto.md5(input.view_of())
+        let next: Vec<u8> = []
+        for i in 0..16 {
+            next.push(digest[i])
+            if out.len() < key_len {
+                out.push(digest[i])
+            }
+        }
+        prev.clear()
+        for i in 0..16 {
+            prev.push(next[i])
+        }
+        rounds = rounds + 1
+    }
+    out
+}
+
+pub fn hkdf_sha1(salt: [u8], ikm: [u8], info: [u8], out_len: u64) -> Vec<u8> {
+    let prk_arr = std.crypto.hmac_sha1(salt, ikm)
+    let prk: Vec<u8> = []
+    for i in 0..20 {
+        prk.push(prk_arr[i])
+    }
+    let out: Vec<u8> = []
+    let mut_t: Vec<u8> = []
+    let counter: u8 = 1u8
+    while out.len() < out_len && counter > 0u8 {
+        let input = std.bytes.Bytes.with_capacity(mut_t.len() + info.len() + 1)
+        input.push_bytes(mut_t.view_of())
+        input.push_bytes(info)
+        input.push_byte(counter)
+        let t_arr = std.crypto.hmac_sha1(prk.view_of(), input.view_of())
+        let t: Vec<u8> = []
+        for i in 0..20 {
+            t.push(t_arr[i])
+        }
+        for i in 0..t.len() {
+            if out.len() < out_len {
+                out.push(t[i])
+            }
+        }
+        mut_t = t
+        counter = counter + 1u8
+    }
+    out
+}
+
+pub fn shadowsocks_subkey(master_key: [u8], salt: [u8], cipher: str) -> std.Result<Vec<u8>, MarrowError> {
+    let len = match shadowsocks_key_len(cipher) {
+        .Some(v) => v
+        .None => return .Err(MarrowError { message: "unsupported Shadowsocks cipher '${cipher}'" })
+    }
+    .Ok(hkdf_sha1(salt, master_key, std.bytes.of_str("ss-subkey").view_of(), len))
+}
+
+pub fn ss_nonce(counter: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..8 {
+        out.push(((counter >> (8u64 * i)) & 255u64).to_u8())
+    }
+    for i in 0..4 {
+        out.push(0u8)
+    }
+    out
+}
+
+pub fn ss_seal(cipher: str, key: [u8], nonce: [u8], plain: [u8]) -> std.Result<Vec<u8>, MarrowError> {
+    let out = std.bytes.Bytes.with_capacity(plain.len() + 16)
+    let ok = if cipher == "aes-128-gcm" || cipher == "aes-256-gcm" {
+        try {
+            std.crypto.aes_gcm_seal(key, nonce, [], plain, mut out)?
+            true
+        } catch {
+            _ => false
+        }
+    } else if cipher == "chacha20-ietf-poly1305" {
+        if key.len() != 32 || nonce.len() != 12 {
+            return .Err(MarrowError { message: "invalid ChaCha20 key or nonce length" })
+        }
+        let k: [u8; 32] = [0u8; 32]
+        let n: [u8; 12] = [0u8; 12]
+        for i in 0..32 {
+            k[i] = key[i]
+        }
+        for i in 0..12 {
+            n[i] = nonce[i]
+        }
+        try {
+            std.crypto.chacha20_poly1305_seal(k, n, [], plain, mut out)?
+            true
+        } catch {
+            _ => false
+        }
+    } else {
+        return .Err(MarrowError { message: "unsupported Shadowsocks cipher '${cipher}'" })
+    }
+    if !ok {
+        return .Err(MarrowError { message: "Shadowsocks AEAD seal failed" })
+    }
+    .Ok(out.view_of().to_vec())
+}
+
+pub fn ss_open(cipher: str, key: [u8], nonce: [u8], sealed: [u8]) -> std.Result<Vec<u8>, MarrowError> {
+    if sealed.len() < 16 {
+        return .Err(MarrowError { message: "Shadowsocks AEAD payload is too short" })
+    }
+    let out = std.bytes.Bytes.with_capacity(sealed.len() - 16)
+    let ok = if cipher == "aes-128-gcm" || cipher == "aes-256-gcm" {
+        try {
+            std.crypto.aes_gcm_open(key, nonce, [], sealed, mut out)?
+            true
+        } catch {
+            _ => false
+        }
+    } else if cipher == "chacha20-ietf-poly1305" {
+        if key.len() != 32 || nonce.len() != 12 {
+            return .Err(MarrowError { message: "invalid ChaCha20 key or nonce length" })
+        }
+        let k: [u8; 32] = [0u8; 32]
+        let n: [u8; 12] = [0u8; 12]
+        for i in 0..32 {
+            k[i] = key[i]
+        }
+        for i in 0..12 {
+            n[i] = nonce[i]
+        }
+        try {
+            std.crypto.chacha20_poly1305_open(k, n, [], sealed, mut out)?
+            true
+        } catch {
+            _ => false
+        }
+    } else {
+        return .Err(MarrowError { message: "unsupported Shadowsocks cipher '${cipher}'" })
+    }
+    if !ok {
+        return .Err(MarrowError { message: "Shadowsocks AEAD open failed" })
+    }
+    .Ok(out.view_of().to_vec())
+}
+
+fn is_ipv4_text(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let dots: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '.' {
+            dots = dots + 1
+        } else if !(b >= '0' && b <= '9') {
+            return false
+        }
+    }
+    dots == 3u64
+}
+
+pub fn ss_target_header(host: str, port: u64) -> std.Result<Vec<u8>, MarrowError> {
+    if host.len() == 0 || host.len() > 255 || port == 0 || port > 65535 {
+        return .Err(MarrowError { message: "invalid Shadowsocks target" })
+    }
+    let out: Vec<u8> = []
+    if is_ipv4_text(host) {
+        let parts = std.text.split(host, ".")
+        if parts.len() != 4 {
+            return .Err(MarrowError { message: "invalid IPv4 target '${host}'" })
+        }
+        out.push(1u8)
+        for i in 0..4 {
+            let n = std.num.parse_u64(parts[i]) ?? 999
+            if n > 255 {
+                return .Err(MarrowError { message: "invalid IPv4 target '${host}'" })
+            }
+            out.push(n.to_u8())
+        }
+    } else {
+        out.push(3u8)
+        out.push(host.len().to_u8())
+        let hb = std.bytes.of_str(host)
+        for i in 0..hb.len() {
+            out.push(hb[i])
+        }
+    }
+    out.push(((port >> 8u64) & 255u64).to_u8())
+    out.push((port & 255u64).to_u8())
+    .Ok(out)
+}

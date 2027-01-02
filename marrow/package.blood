@@ -1,0 +1,11 @@
+Package {
+    name: "marrow"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Scheduler]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "tls.io", caps: [.Fs, .Net] }
+    ]
+}

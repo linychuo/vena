@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.30"
+    members: [".", "marrow", "marrow-cli", "third_party/tls", "third_party/tls-io"]
+}

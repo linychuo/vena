@@ -1,0 +1,161 @@
+namespace marrow
+
+pub struct CoreState {
+    pub version: str = "marrow-0.1.0"
+    pub config: Config = Config {}
+    pub groups: Vec<ProxyGroupView> = []
+    pub connections: Vec<ConnectionView> = []
+    pub upload_total: u64 = 0
+    pub download_total: u64 = 0
+    pub logs: Vec<LogEntry> = []
+    pub stop_requested: bool = false
+}
+
+fn group_view_kind(kind: str) -> str {
+    match kind {
+        "select" => "Selector"
+        "url-test" => "URLTest"
+        "fallback" => "Fallback"
+        "load-balance" => "LoadBalance"
+        _ => "Selector"
+    }
+}
+
+fn groups_from_config(cfg: Config) -> Vec<ProxyGroupView> {
+    let groups: Vec<ProxyGroupView> = []
+    for i in 0..cfg.proxy_groups.len() {
+        let src = cfg.proxy_groups[i]
+        let g = ProxyGroupView {}
+        g.name = src.name.clone()
+        g.kind = group_view_kind(src.kind)
+        g.all = src.proxies.clone()
+        if src.proxies.len() > 0 {
+            g.now = src.proxies[0].clone()
+        } else {
+            g.now = "DIRECT".clone()
+        }
+        groups.push(g)
+    }
+    groups
+}
+
+pub fn core_state_from_config(move cfg: Config) -> CoreState {
+    let state = CoreState {}
+    let groups = groups_from_config(cfg)
+    state.config = cfg
+    state.groups = groups
+    state
+}
+
+/// Replaces the configuration in place, rebuilding groups while preserving selections
+/// that are still valid members of the same group.
+pub fn core_reload(mut state: CoreState, move cfg: Config) -> CoreSnapshot {
+    let fresh = groups_from_config(cfg)
+    for i in 0..fresh.len() {
+        for j in 0..state.groups.len() {
+            if fresh[i].name == state.groups[j].name {
+                let selected = state.groups[j].now.clone()
+                if group_contains_member(fresh[i], selected) {
+                    fresh[i].now = selected
+                }
+            }
+        }
+    }
+    state.config = cfg
+    state.groups = fresh
+    core_snapshot(state)
+}
+
+pub fn core_snapshot(state: CoreState) -> CoreSnapshot {
+    let snap = CoreSnapshot {}
+    snap.version = state.version.clone()
+    snap.mode = state.config.mode.clone()
+    snap.mixed_port = state.config.mixed_port
+    snap.allow_lan = state.config.allow_lan
+    snap.groups = state.groups.clone()
+    snap.connections = state.connections.clone()
+    snap.active = state.connections.len()
+    snap.total_proxies = state.config.proxies.len() + 3u64
+    snap.upload_total = state.upload_total
+    snap.download_total = state.download_total
+    snap.logs = state.logs.clone()
+    snap
+}
+
+fn group_contains_member(g: ProxyGroupView, node: str) -> bool {
+    if node == "DIRECT" || node == "REJECT" || node == "GLOBAL" || node == g.name {
+        return true
+    }
+    for i in 0..g.all.len() {
+        if g.all[i] == node {
+            return true
+        }
+    }
+    false
+}
+
+pub fn core_select(mut state: CoreState, group: str, node: str) -> std.Result<CoreSnapshot, MarrowError> {
+    let found: i64 = -1
+    for i in 0..state.groups.len() {
+        if state.groups[i].name == group {
+            found = i.to_i64()
+        }
+    }
+    if found < 0 {
+        return .Err(MarrowError { message: "unknown proxy group '${group}'" })
+    }
+    let idx = found.to_u64()
+    let g = state.groups[idx]
+    if !group_contains_member(g, node) {
+        return .Err(MarrowError { message: "node '${node}' is not a member of group '${group}'" })
+    }
+    if g.kind != "Selector" && g.kind != "URLTest" && g.kind != "Fallback" && g.kind != "LoadBalance" {
+        return .Err(MarrowError { message: "group '${group}' is not selectable" })
+    }
+    state.groups[idx].now = node.clone()
+    .Ok(core_snapshot(state))
+}
+
+pub fn core_record_traffic(mut state: CoreState, up: u64, down: u64) {
+    state.upload_total = state.upload_total + up
+    state.download_total = state.download_total + down
+}
+
+pub fn core_add_connection(mut state: CoreState, move conn: ConnectionView) {
+    state.connections.push(conn)
+}
+
+pub fn core_connection_delta(mut state: CoreState, id: str, up: u64, down: u64) {
+    state.upload_total = state.upload_total + up
+    state.download_total = state.download_total + down
+    for i in 0..state.connections.len() {
+        if state.connections[i].id == id {
+            state.connections[i].upload = state.connections[i].upload + up
+            state.connections[i].download = state.connections[i].download + down
+        }
+    }
+}
+
+pub fn core_disconnect(mut state: CoreState, id: str) -> bool {
+    let found: u64 = state.connections.len()
+    for i in 0..state.connections.len() {
+        if found >= state.connections.len() && state.connections[i].id == id {
+            found = i
+        }
+    }
+    if found >= state.connections.len() {
+        return false
+    }
+    let _ = (try state.connections.remove(found)).ok()
+    true
+}
+
+pub fn core_log(mut state: CoreState, level: str, msg: str) {
+    let entry = LogEntry {}
+    entry.level = level.clone()
+    entry.msg = msg.clone()
+    state.logs.push(entry)
+    while state.logs.len() > 512 {
+        let _ = (try state.logs.remove(0)).ok()
+    }
+}

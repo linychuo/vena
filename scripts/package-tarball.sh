@@ -37,8 +37,6 @@ cp "$ROOT/vena" "$STAGE/bin/.vena-unwrapped"
 cp "$ROOT/bin/vena-tray" "$STAGE/bin/vena-tray"
 cp "$WGPU_LIB" "$STAGE/lib/libwgpu_native.so"
 cp "$ROOT/assets/vena.svg" "$STAGE/share/icons/hicolor/scalable/apps/vena.svg"
-cp "$ROOT/scripts/setup-tun.sh" "$STAGE/share/vena/setup-tun.sh"
-chmod 0755 "$STAGE/share/vena/setup-tun.sh"
 cp "$ROOT/README.md" "$STAGE/README.md"
 chmod 0755 "$STAGE/bin/.vena-unwrapped" "$STAGE/bin/vena-tray"
 
@@ -55,7 +53,6 @@ fi
 export VENA_TRAY="$HERE/vena-tray"
 export VENA_BIN="$HERE/vena"
 export VENA_ICON="$HERE/../share/icons/hicolor/scalable/apps/vena.svg"
-export VENA_SETUP_TUN="$HERE/../share/vena/setup-tun.sh"
 exec "$HERE/.vena-unwrapped" "$@"
 EOF
 chmod 0755 "$STAGE/bin/vena"

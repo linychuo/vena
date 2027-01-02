@@ -1,0 +1,6 @@
+/marrow
+/build/
+/dist/
+/sysroot-*/
+*.o
+*.profraw

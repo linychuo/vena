@@ -1,0 +1,300 @@
+namespace marrow
+
+pub struct OutboundSpec {
+    pub name: str = ""
+    pub kind: str = ""
+    pub server: str = ""
+    pub port: u64 = 0
+    pub username: str = ""
+    pub password: str = ""
+    pub cipher: str = ""
+    pub sni: str = ""
+    pub skip_cert_verify: bool = false
+}
+
+pub fn rewrite_host(cfg: Config, host: str) -> str {
+    let current = ascii_lower(host)
+    let hops: u64 = 0
+    while hops < 8 {
+        let found = false
+        for i in 0..cfg.hosts.len() {
+            if cfg.hosts[i].domain == current {
+                let next = cfg.hosts[i].target.clone()
+                if next == current {
+                    return current
+                }
+                return rewrite_host(cfg, next)
+            }
+        }
+        if !found {
+            return current
+        }
+        hops = hops + 1
+    }
+    current
+}
+
+pub fn lookup_outbound(state: CoreState, name: str) -> Option<OutboundSpec> {
+    for i in 0..state.config.proxies.len() {
+        let p = state.config.proxies[i]
+        if p.name == name {
+            let spec = OutboundSpec {}
+            spec.name = p.name.clone()
+            spec.kind = p.kind.clone()
+            spec.server = rewrite_host(state.config, p.server)
+            spec.port = p.port
+            spec.username = p.username.clone()
+            spec.password = p.password.clone()
+            spec.cipher = p.cipher.clone()
+            spec.sni = p.sni.clone()
+            spec.skip_cert_verify = p.skip_cert_verify
+            return .Some(spec)
+        }
+    }
+    .None
+}
+
+pub fn build_socks5_greeting(has_auth: bool) -> Vec<u8> {
+    if has_auth {
+        [5u8, 1u8, 2u8].to_vec()
+    } else {
+        [5u8, 1u8, 0u8].to_vec()
+    }
+}
+
+pub fn build_socks5_auth(user: str, pass: str) -> std.Result<Vec<u8>, MarrowError> {
+    if user.len() > 255 || pass.len() > 255 {
+        return .Err(MarrowError { message: "SOCKS5 credentials are too long" })
+    }
+    let out: Vec<u8> = [1u8].to_vec()
+    out.push(user.len().to_u8())
+    let ub = std.bytes.of_str(user)
+    for i in 0..ub.len() {
+        out.push(ub[i])
+    }
+    out.push(pass.len().to_u8())
+    let pb = std.bytes.of_str(pass)
+    for i in 0..pb.len() {
+        out.push(pb[i])
+    }
+    .Ok(out)
+}
+
+pub fn build_socks5_connect(host: str, port: u64) -> std.Result<Vec<u8>, MarrowError> {
+    if host.len() == 0 || host.len() > 255 {
+        return .Err(MarrowError { message: "SOCKS5 target host length is invalid" })
+    }
+    if port == 0 || port > 65535 {
+        return .Err(MarrowError { message: "invalid SOCKS5 target port ${port}" })
+    }
+    let out: Vec<u8> = [5u8, 1u8, 0u8, 3u8].to_vec()
+    out.push(host.len().to_u8())
+    let hb = std.bytes.of_str(host)
+    for i in 0..hb.len() {
+        out.push(hb[i])
+    }
+    out.push(((port >> 8u64) & 255u64).to_u8())
+    out.push((port & 255u64).to_u8())
+    .Ok(out)
+}
+
+pub fn parse_socks5_method(buf: [u8]) -> std.Result<u8, MarrowError> {
+    if buf.len() < 2 || buf[0] != 5u8 {
+        return .Err(MarrowError { message: "invalid SOCKS5 method reply" })
+    }
+    .Ok(buf[1])
+}
+
+pub fn parse_socks5_auth_reply(buf: [u8]) -> bool {
+    buf.len() >= 2 && buf[0] == 1u8 && buf[1] == 0u8
+}
+
+pub fn parse_socks5_connect_status(buf: [u8]) -> bool {
+    buf.len() >= 2 && buf[0] == 5u8 && buf[1] == 0u8
+}
+
+fn base64_basic(user: str, pass: str) -> str {
+    let raw = "${user}:${pass}"
+    let bytes = std.bytes.of_str(raw)
+    let out = ""
+    std.enc.push_base64(mut out, bytes.view_of(), bytes.len(), std.enc.Base64.Standard)
+    out
+}
+
+pub fn build_http_connect_request(host: str, port: u64, user: str, pass: str) -> str {
+    let authority = if std.text.contains(host, ":") {
+        "[${host}]:${port}"
+    } else {
+        "${host}:${port}"
+    }
+    let out = ""
+    out.push("CONNECT ${authority} HTTP/1.1\r\n")
+    out.push("Host: ${authority}\r\n")
+    out.push("Proxy-Connection: Keep-Alive\r\n")
+    if user.len() > 0 {
+        out.push("Proxy-Authorization: Basic ${base64_basic(user, pass)}\r\n")
+    }
+    out.push("\r\n")
+    out
+}
+
+pub fn parse_http_connect_response(head: str) -> bool {
+    let first_end = try {
+        std.text.find(head, "\r\n")?
+    } catch {
+        _ => head.len()
+    }
+    let line = head[0..first_end].clone()
+    let parts = std.text.split(line, " ")
+    if parts.len() < 2 {
+        return false
+    }
+    let code = std.text.trim(parts[1])
+    code == "200"
+}
+
+fn close_fd(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn read_exact(fd: std.os.Fd, n: u64) -> std.Result<Vec<u8>, MarrowError> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(n)
+    while buf.len() < n {
+        let got = try {
+            std.sys.Net.recv(fd, mut buf)?
+        } catch {
+            _ => return .Err(MarrowError { message: "proxy response read failed" })
+        }
+        if got == 0 {
+            return .Err(MarrowError { message: "proxy closed connection during handshake" })
+        }
+    }
+    .Ok(buf.view_of()[0..n].to_vec())
+}
+
+fn send_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    return try {
+        std.sys.Net.send(fd, data)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+fn socks5_handshake(fd: std.os.Fd, spec: OutboundSpec, target: Target) -> std.Result<(), MarrowError> needs { std.sys.Net } {
+    let has_auth = spec.username.len() > 0
+    let greeting = build_socks5_greeting(has_auth)
+    if !send_all(fd, greeting.view_of()) {
+        return .Err(MarrowError { message: "failed to send SOCKS5 greeting" })
+    }
+    let method_buf = read_exact(fd, 2)?
+    let method = parse_socks5_method(method_buf.view_of())?
+    if has_auth {
+        if method != 2u8 {
+            return .Err(MarrowError { message: "SOCKS5 proxy did not accept username/password auth" })
+        }
+        let auth = build_socks5_auth(spec.username, spec.password)?
+        if !send_all(fd, auth.view_of()) {
+            return .Err(MarrowError { message: "failed to send SOCKS5 auth" })
+        }
+        let reply = read_exact(fd, 2)?
+        if !parse_socks5_auth_reply(reply.view_of()) {
+            return .Err(MarrowError { message: "SOCKS5 authentication failed" })
+        }
+    } else if method != 0u8 {
+        return .Err(MarrowError { message: "SOCKS5 proxy requires unsupported authentication" })
+    }
+    let req = build_socks5_connect(target.host, target.port)?
+    if !send_all(fd, req.view_of()) {
+        return .Err(MarrowError { message: "failed to send SOCKS5 connect request" })
+    }
+    let head = read_exact(fd, 4)?
+    if !parse_socks5_connect_status(head.view_of()) {
+        return .Err(MarrowError { message: "SOCKS5 connect request was rejected" })
+    }
+    let atyp = head[3]
+    if atyp == 1u8 {
+        let _ = read_exact(fd, 4 + 2)?
+    } else if atyp == 3u8 {
+        let len_buf = read_exact(fd, 1)?
+        let n = len_buf[0].to_u64()
+        let _ = read_exact(fd, n + 2)?
+    } else if atyp == 4u8 {
+        let _ = read_exact(fd, 16 + 2)?
+    } else {
+        return .Err(MarrowError { message: "SOCKS5 proxy returned unknown address type" })
+    }
+    .Ok(())
+}
+
+fn dial_socks5(spec: OutboundSpec, target: Target) -> std.Result<std.os.Fd, MarrowError> needs { std.sys.Dns, std.sys.Net, std.os.Libc } {
+    let fd = dial_direct(spec.server, spec.port)?
+    match socks5_handshake(fd, spec, target) {
+        .Ok(()) => .Ok(fd)
+        .Err(e) => {
+            close_fd(move fd)
+            .Err(e)
+        }
+    }
+}
+
+fn http_proxy_handshake(fd: std.os.Fd, spec: OutboundSpec, target: Target) -> std.Result<(), MarrowError> needs { std.sys.Net } {
+    let req = build_http_connect_request(target.host, target.port, spec.username, spec.password)
+    let bytes = std.bytes.of_str(req)
+    if !send_all(fd, bytes.view_of()) {
+        return .Err(MarrowError { message: "failed to send HTTP proxy CONNECT request" })
+    }
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        let s = try {
+            std.text.from_utf8_slice(buf.view_of())?
+        } catch {
+            _ => return .Err(MarrowError { message: "invalid HTTP proxy response" })
+        }
+        let complete = try {
+            std.text.find(s, "\r\n\r\n")?
+            true
+        } catch {
+            _ => false
+        }
+        if complete {
+            if parse_http_connect_response(s) {
+                return .Ok(())
+            }
+            return .Err(MarrowError { message: "HTTP proxy CONNECT failed" })
+        }
+        if buf.len() >= 65536 {
+            return .Err(MarrowError { message: "HTTP proxy response header is too large" })
+        }
+        let got = try {
+            std.sys.Net.recv(fd, mut buf)?
+        } catch {
+            _ => return .Err(MarrowError { message: "failed to read HTTP proxy response" })
+        }
+        if got == 0 {
+            return .Err(MarrowError { message: "HTTP proxy closed connection during CONNECT" })
+        }
+    }
+}
+
+fn dial_http_proxy(spec: OutboundSpec, target: Target) -> std.Result<std.os.Fd, MarrowError> needs { std.sys.Dns, std.sys.Net, std.os.Libc } {
+    let fd = dial_direct(spec.server, spec.port)?
+    match http_proxy_handshake(fd, spec, target) {
+        .Ok(()) => .Ok(fd)
+        .Err(e) => {
+            close_fd(move fd)
+            .Err(e)
+        }
+    }
+}
+
+pub fn dial_outbound(spec: OutboundSpec, target: Target) -> std.Result<std.os.Fd, MarrowError> needs { std.sys.Dns, std.sys.Net, std.os.Libc } {
+    let kind = spec.kind
+    if kind == "socks5" || kind == "socks" {
+        return dial_socks5(spec, target)
+    }
+    if kind == "http" || kind == "https" {
+        return dial_http_proxy(spec, target)
+    }
+    .Err(MarrowError { message: "outbound type '${kind}' is not implemented yet" })
+}

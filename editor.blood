@@ -12,29 +12,27 @@ fn editor_command() -> str needs { std.sys.Env } {
     std.sys.Env.var("VISUAL") ?? std.sys.Env.var("EDITOR") ?? default_editor()
 }
 
-/// Validates a Clash config with `mihomo -t`, returning the validator's output.
-pub fn validate_profile(paths: Paths, config_path: str, mihomo: str) -> std.Result<str, str> needs { std.sys.Process } {
-    let cmd = std.sys.command(mihomo)
-    std.sys.arg(mut cmd, "-t")
-    std.sys.arg(mut cmd, "-d")
-    std.sys.arg(mut cmd, paths.home.clone())
-    std.sys.arg(mut cmd, "-f")
-    std.sys.arg(mut cmd, config_path.clone())
-    let out = try {
-        std.sys.Process.run(cmd)?
+/// Validates a Clash config with Marrow's parser and validator.
+pub fn validate_profile(paths: Paths, config_path: str, mihomo: str) -> std.Result<str, str> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(config_path)?
     } catch {
-        std.sys.Nonzero { output } => {
-            let msg = if std.text.trim(output.stderr).len() > 0 {
-                std.text.trim(output.stderr)
-            } else {
-                std.text.trim(output.stdout)
-            }
-            return .Err("mihomo rejected the config: ${msg}")
-        }
-        std.sys.IoError { .. } => return .Err("cannot run mihomo '$mihomo'")
+        _ => return .Err("cannot read configuration '${config_path}'")
     }
-    let text = std.text.trim(out.stdout)
-    if text.len() > 0 { .Ok(text) } else { .Ok("config OK") }
+    let cfg = match marrow.parse_config(text) {
+        .Ok(c) => c
+        .Err(e) => return .Err("marrow rejected the config: ${e.message}")
+    }
+    let report = marrow.validate_config(cfg)
+    if report.errors.len() > 0 {
+        return .Err("marrow rejected the config: ${report.errors[0]}")
+    }
+    let note = if report.warnings.len() > 0 {
+        "config OK (${report.warnings.len()} warnings)"
+    } else {
+        "config OK"
+    }
+    .Ok(note)
 }
 
 fn run_editor(program: str, args: Vec<str>) -> std.Result<std.sys.Exit, str> needs { std.sys.Process } {

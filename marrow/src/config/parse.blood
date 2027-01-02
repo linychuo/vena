@@ -1,0 +1,361 @@
+namespace marrow
+
+fn deref(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
+    match doc.resolve(id) {
+        .Some(r) => r
+        .None => id
+    }
+}
+
+fn node_map(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    match doc.kind(deref(doc, id)) {
+        yaml.NodeKind.Map => true
+        _ => false
+    }
+}
+
+fn field_node(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    match doc.get(node, key) {
+        .Some(id) => .Some(deref(doc, id))
+        .None => .None
+    }
+}
+
+fn field_str(doc: yaml.Doc, node: yaml.NodeId, key: str) -> str {
+    match field_node(doc, node, key) {
+        .Some(id) => match doc.as_str(id) {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+fn field_u64(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Option<u64> {
+    match field_node(doc, node, key) {
+        .Some(id) => {
+            match doc.as_u64(id) {
+                .Some(v) => .Some(v)
+                .None => match doc.as_str(id) {
+                    .Some(s) => try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+                    .None => .None
+                }
+            }
+        }
+        .None => .None
+    }
+}
+
+fn field_bool(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Option<bool> {
+    match field_node(doc, node, key) {
+        .Some(id) => doc.as_bool(id)
+        .None => .None
+    }
+}
+
+fn field_str_list(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match field_node(doc, node, key) {
+        .Some(seq) => match doc.kind(seq) {
+            yaml.NodeKind.Seq => {
+                let n = doc.child_count(seq)
+                for i in 0..n {
+                    match doc.at(seq, i) {
+                        .Some(item) => match doc.as_str(deref(doc, item)) {
+                            .Some(s) => out.push(s.clone())
+                            .None => ()
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+        .None => ()
+    }
+    out
+}
+
+fn parse_api(doc: yaml.Doc, root: yaml.NodeId) -> ApiConfig {
+    let api = ApiConfig {}
+    let ctl = field_str(doc, root, "external-controller")
+    if ctl.len() > 0 {
+        api.external_controller = ctl
+    }
+    api.secret = field_str(doc, root, "secret")
+    api
+}
+
+fn parse_dns(doc: yaml.Doc, root: yaml.NodeId) -> DnsConfig {
+    let dns = DnsConfig {}
+    match field_node(doc, root, "dns") {
+        .Some(node) => {
+            if !node_map(doc, node) {
+                return dns
+            }
+            match field_bool(doc, node, "enable") {
+                .Some(v) => dns.enable = v
+                .None => ()
+            }
+            dns.listen = field_str(doc, node, "listen")
+            match field_bool(doc, node, "ipv6") {
+                .Some(v) => dns.ipv6 = v
+                .None => ()
+            }
+            let mode = field_str(doc, node, "enhanced-mode")
+            if mode.len() > 0 {
+                dns.enhanced_mode = mode
+            }
+            dns.fake_ip_range = field_str(doc, node, "fake-ip-range")
+            dns.default_nameserver = field_str_list(doc, node, "default-nameserver")
+            dns.nameserver = field_str_list(doc, node, "nameserver")
+            dns.fake_ip_filter = field_str_list(doc, node, "fake-ip-filter")
+        }
+        .None => ()
+    }
+    dns
+}
+
+fn parse_ws_opts(doc: yaml.Doc, node: yaml.NodeId) -> (str, str) {
+    let path = ""
+    let host = ""
+    match field_node(doc, node, "ws-opts") {
+        .Some(ws) => {
+            if node_map(doc, ws) {
+                path = field_str(doc, ws, "path")
+                match field_node(doc, ws, "headers") {
+                    .Some(headers) => host = field_str(doc, headers, "Host")
+                    .None => ()
+                }
+            }
+        }
+        .None => ()
+    }
+    (path, host)
+}
+
+fn parse_proxy(doc: yaml.Doc, node: yaml.NodeId) -> ProxyConfig {
+    let p = ProxyConfig {}
+    p.name = field_str(doc, node, "name")
+    p.kind = field_str(doc, node, "type")
+    p.server = field_str(doc, node, "server")
+    p.port = field_u64(doc, node, "port") ?? 0
+    p.uuid = field_str(doc, node, "uuid")
+    p.password = field_str(doc, node, "password")
+    p.cipher = field_str(doc, node, "cipher")
+    p.username = field_str(doc, node, "username")
+    match field_bool(doc, node, "udp") {
+        .Some(v) => p.udp = v
+        .None => ()
+    }
+    match field_bool(doc, node, "tls") {
+        .Some(v) => p.tls = v
+        .None => ()
+    }
+    p.sni = field_str(doc, node, "sni")
+    p.alpn = field_str_list(doc, node, "alpn")
+    p.network = field_str(doc, node, "network")
+    p.flow = field_str(doc, node, "flow")
+    p.client_fp = field_str(doc, node, "client-fingerprint")
+    p.reality_public_key = field_str(doc, node, "public-key")
+    p.reality_short_id = field_str(doc, node, "short-id")
+    match field_bool(doc, node, "skip-cert-verify") {
+        .Some(v) => p.skip_cert_verify = v
+        .None => ()
+    }
+    match field_node(doc, node, "reality-opts") {
+        .Some(ro) => {
+            if node_map(doc, ro) {
+                p.reality = true
+                let pk = field_str(doc, ro, "public-key")
+                if pk.len() > 0 {
+                    p.reality_public_key = pk
+                }
+                let sid = field_str(doc, ro, "short-id")
+                if sid.len() > 0 {
+                    p.reality_short_id = sid
+                }
+            }
+        }
+        .None => ()
+    }
+    let (ws_path, ws_host) = parse_ws_opts(doc, node)
+    p.ws_path = ws_path
+    p.ws_host = ws_host
+    p.alter_id = field_u64(doc, node, "alterId") ?? 0
+    p.dialer_proxy = field_str(doc, node, "dialer-proxy")
+    p
+}
+
+fn parse_proxies(doc: yaml.Doc, root: yaml.NodeId) -> Vec<ProxyConfig> {
+    let out: Vec<ProxyConfig> = []
+    match field_node(doc, root, "proxies") {
+        .Some(seq) => match doc.kind(seq) {
+            yaml.NodeKind.Seq => {
+                let n = doc.child_count(seq)
+                for i in 0..n {
+                    match doc.at(seq, i) {
+                        .Some(item) => {
+                            let node = deref(doc, item)
+                            if node_map(doc, node) {
+                                out.push(parse_proxy(doc, node))
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+        .None => ()
+    }
+    out
+}
+
+fn parse_groups(doc: yaml.Doc, root: yaml.NodeId) -> Vec<ProxyGroupConfig> {
+    let out: Vec<ProxyGroupConfig> = []
+    match field_node(doc, root, "proxy-groups") {
+        .Some(seq) => match doc.kind(seq) {
+            yaml.NodeKind.Seq => {
+                let n = doc.child_count(seq)
+                for i in 0..n {
+                    match doc.at(seq, i) {
+                        .Some(item) => {
+                            let node = deref(doc, item)
+                            if node_map(doc, node) {
+                                let g = ProxyGroupConfig {}
+                                g.name = field_str(doc, node, "name")
+                                let kind = field_str(doc, node, "type")
+                                if kind.len() > 0 {
+                                    g.kind = kind
+                                }
+                                g.proxies = field_str_list(doc, node, "proxies")
+                                g.url = field_str(doc, node, "url")
+                                g.interval = field_u64(doc, node, "interval") ?? 0
+                                g.timeout = field_u64(doc, node, "timeout") ?? 0
+                                g.tolerance = field_u64(doc, node, "tolerance") ?? 0
+                                g.strategy = field_str(doc, node, "strategy")
+                                out.push(g)
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+        .None => ()
+    }
+    out
+}
+
+fn parse_rules(doc: yaml.Doc, root: yaml.NodeId) -> Vec<str> {
+    field_str_list(doc, root, "rules")
+}
+
+fn trim_quotes(s: str) -> str {
+    let t = std.text.trim(s)
+    if t.len() >= 2 {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return t[1..t.len() - 1].clone()
+        }
+    }
+    t
+}
+
+fn parse_hosts_text(text: str) -> Vec<HostOverride> {
+    let out: Vec<HostOverride> = []
+    let in_hosts = false
+    for line in text.lines() {
+        let trimmed = std.text.trim(line)
+        if trimmed.len() == 0 || std.text.starts_with(trimmed, "#") {
+            continue
+        }
+        let indent = line.len() - std.text.trim_start(line).len()
+        if indent == 0 {
+            in_hosts = trimmed == "hosts:"
+            continue
+        }
+        if !in_hosts {
+            continue
+        }
+        let colon = try {
+            std.text.find(trimmed, ":")?
+        } catch {
+            _ => continue
+        }
+        let key = trim_quotes(trimmed[0..colon])
+        let val = trim_quotes(trimmed[colon + 1..trimmed.len()])
+        if key.len() == 0 || val.len() == 0 {
+            continue
+        }
+        let h = HostOverride {}
+        h.domain = ascii_lower_host(key)
+        h.target = val
+        out.push(h)
+    }
+    out
+}
+
+fn ascii_lower_host(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_upper(b) {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_config(text: str) -> std.Result<Config, MarrowError> {
+    let doc = try {
+        yaml.Doc.parse(text)?
+    } catch {
+        _ => return .Err(MarrowError { message: "invalid YAML configuration" })
+    }
+    let root = match doc.root_id() {
+        .Some(r) => deref(doc, r)
+        .None => return .Err(MarrowError { message: "configuration is empty" })
+    }
+    if !node_map(doc, root) {
+        return .Err(MarrowError { message: "configuration root must be a mapping" })
+    }
+    let cfg = Config {}
+    cfg.mixed_port = field_u64(doc, root, "mixed-port") ?? 7890
+    cfg.port = field_u64(doc, root, "port") ?? 0
+    cfg.socks_port = field_u64(doc, root, "socks-port") ?? 0
+    cfg.redir_port = field_u64(doc, root, "redir-port") ?? 0
+    cfg.tproxy_port = field_u64(doc, root, "tproxy-port") ?? 0
+    match field_bool(doc, root, "allow-lan") {
+        .Some(v) => cfg.allow_lan = v
+        .None => ()
+    }
+    let bind = field_str(doc, root, "bind-address")
+    if bind.len() > 0 {
+        cfg.bind_address = bind
+    }
+    let mode = field_str(doc, root, "mode")
+    if mode.len() > 0 {
+        cfg.mode = mode
+    }
+    let log_level = field_str(doc, root, "log-level")
+    if log_level.len() > 0 {
+        cfg.log_level = log_level
+    }
+    match field_bool(doc, root, "ipv6") {
+        .Some(v) => cfg.ipv6 = v
+        .None => ()
+    }
+    cfg.api = parse_api(doc, root)
+    cfg.dns = parse_dns(doc, root)
+    cfg.proxies = parse_proxies(doc, root)
+    cfg.hosts = parse_hosts_text(text)
+    cfg.proxy_groups = parse_groups(doc, root)
+    cfg.rules = parse_rules(doc, root)
+    .Ok(cfg)
+}

@@ -1,0 +1,97 @@
+namespace marrow
+
+/// Starts the loopback mixed listener and accepts connections. Each accepted connection
+/// runs on a dedicated OS thread in this initial v0.1 baseline, sharing `CoreState`.
+/// The caller supplies an owned reference to the shared state; embedded hosts keep another
+/// `Shared` reference to apply `CoreCommand`s while this server runs.
+pub fn run_mixed_server(move shared: std.sync.Shared<std.sync.Mutex<CoreState>>) -> std.Result<(), MarrowError> needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.TlsRoots,
+    std.sys.Threads,
+    std.sys.Stdio,
+    std.os.Libc,
+} {
+    let port = std.sync.Shared.with_mutex<CoreState, u16>(shared, { mut s: CoreState =>
+        s.config.mixed_port.to_u16()
+    })
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    } catch {
+        _ => {
+            std.sync.Shared.release_mutex(move shared)
+            return .Err(MarrowError { message: "cannot listen on 127.0.0.1:${port}" })
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => {
+            std.sync.Shared.release_mutex(move shared)
+            return .Err(MarrowError { message: "cannot open poller for mixed listener" })
+        }
+    }
+    let listener_raw = std.os.Fd.borrow(listener).raw_fd()
+    let reg = try {
+        std.sys.Poll.register(mut poll, listener_raw, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        true
+    } catch {
+        _ => false
+    }
+    if !reg {
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sync.Shared.release_mutex(move shared)
+        return .Err(MarrowError { message: "cannot register mixed listener with poller" })
+    }
+    std.sys.Stdio.eprintln("marrow: mixed-direct listening on 127.0.0.1:${port}")
+    let threads: Vec<std.sys.Thread<()>> = []
+    let next_id: u64 = 0u64
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let result: std.Result<(), MarrowError> = loop {
+        let stopping = std.sync.Shared.with_mutex<CoreState, bool>(shared, { mut s: CoreState =>
+            s.stop_requested
+        })
+        if stopping {
+            break .Ok(())
+        }
+        events.clear()
+        let ready = try {
+            std.sys.Poll.wait(mut poll, mut events, .Some(200_000_000u64))?
+        } catch {
+            _ => break .Err(MarrowError { message: "poller wait failed" })
+        }
+        if ready == 0 {
+            continue
+        }
+        let client = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            _ => continue
+        }
+        let raw = std.os.into_raw(move client)
+        let id = "c${next_id}"
+        next_id += 1u64
+        let job = ConnectionJob { raw_fd: raw, id: move id, state: std.sync.Shared.share(shared) }
+        match std.sys.Thread.spawn(job, { move job => handle_mixed_direct(move job) }) {
+            .Ok(t) => threads.push(t)
+            .Err(err) => {
+                std.sys.Stdio.eprintln("marrow: cannot spawn connection worker: ${err.error.path}")
+                let f = std.os.from_raw(err.arg.raw_fd)
+                std.sys.Net.close_quiet(move f)
+                std.sync.Shared.release_mutex(move err.arg.state)
+            }
+        }
+    }
+    std.sys.Poll.deregister(mut poll, listener_raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    for t in move threads {
+        let _ = std.sys.Thread.join(move t)
+    }
+    std.sync.Shared.release_mutex(move shared)
+    result
+}

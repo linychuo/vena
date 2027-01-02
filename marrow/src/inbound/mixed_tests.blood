@@ -1,0 +1,51 @@
+namespace marrow
+
+test "parse http connect request" {
+    let head = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+    let req = parse_http_connect(head)?
+    assert req.target.host == "example.com"
+    assert req.target.port == 443
+    assert req.consumed == head.len()
+    let ipv6 = "CONNECT [2001:db8::1]:8443 HTTP/1.1\r\n\r\n"
+    let req6 = parse_http_connect(ipv6)?
+    assert req6.target.host == "2001:db8::1"
+    assert req6.target.port == 8443
+    let bad = parse_http_connect("GET / HTTP/1.1\r\n\r\n")
+    assert bad.is_err()
+    let incomplete = parse_http_connect("CONNECT example.com:443 HTTP/1.1\r\n")
+    assert incomplete.is_err()
+}
+
+test "parse socks5 greeting and domain connect" {
+    let greet = parse_socks_greeting([5u8, 2u8, 0u8, 2u8])?
+    assert greet.methods.len() == 2
+    assert greet.methods[0] == 0u8
+    assert greet.methods[1] == 2u8
+    assert parse_socks_greeting([4u8, 1u8, 0u8]).is_err()
+    let req: Vec<u8> = [5u8, 1u8, 0u8, 3u8, 11u8].to_vec()
+    let domain = std.bytes.of_str("example.com")
+    for i in 0..domain.len() {
+        req.push(domain[i])
+    }
+    req.push(1u8)
+    req.push(187u8)
+    let parsed = parse_socks_request(req)?
+    assert parsed.cmd == 1u8
+    assert parsed.target.host == "example.com"
+    assert parsed.target.port == 443
+    assert parsed.consumed == 18
+}
+
+test "parse socks5 ipv4 request and build replies" {
+    let req: Vec<u8> = [5u8, 1u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, 0u8, 80u8].to_vec()
+    let parsed = parse_socks_request(req)?
+    assert parsed.target.host == "127.0.0.1"
+    assert parsed.target.port == 80
+    assert parsed.consumed == 10
+    let ok = socks_method_reply(0u8)
+    assert ok.len() == 2
+    assert ok[0] == 5u8
+    assert ok[1] == 0u8
+    assert socks_reply_success().len() == 10
+    assert socks_reply_error(1u8)[1] == 1u8
+}

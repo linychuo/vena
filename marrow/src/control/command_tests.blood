@@ -1,0 +1,75 @@
+namespace marrow
+
+fn command_test_state() -> CoreState {
+    let cfg = Config {}
+    let g = ProxyGroupConfig {}
+    g.name = "PROXY".clone()
+    g.kind = "select".clone()
+    g.proxies = ["HK 01".clone(), "JP 01".clone(), "DIRECT".clone()]
+    cfg.proxy_groups = [g].to_vec()
+    let p = ProxyConfig {}
+    p.name = "HK 01".clone()
+    p.kind = "trojan".clone()
+    p.server = "hk.example".clone()
+    p.port = 443
+    cfg.proxies = [p].to_vec()
+    core_state_from_config(move cfg)
+}
+
+test "core command select returns snapshot and failure event" {
+    provide { std.sys.Host } {
+    let shared = std.sync.Shared.new_mutex<CoreState>(command_test_state())
+    let ev = apply_core_command(shared, CoreCommand.Select { group: "PROXY".clone(), node: "JP 01".clone() })
+    match ev {
+        .Snapshot(snap) => {
+            assert snap.groups.len() == 1
+            assert snap.groups[0].now == "JP 01"
+        }
+        _ => assert false
+    }
+    let ev2 = apply_core_command(shared, CoreCommand.Select { group: "MISSING".clone(), node: "DIRECT".clone() })
+    match ev2 {
+        .Failed(msg) => assert std.text.contains(msg, "unknown proxy group")
+        _ => assert false
+    }
+    std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "core command disconnect updates shared connection table" {
+    provide { std.sys.Host } {
+    let shared = std.sync.Shared.new_mutex<CoreState>(command_test_state())
+    std.sync.Shared.with_mutex<CoreState, ()>(shared, { mut s: CoreState =>
+        {
+            let c = ConnectionView {}
+            c.id = "c1".clone()
+            s.connections.push(move c)
+        }
+    })
+    let ev = apply_core_command(shared, CoreCommand.Disconnect { id: "c1".clone() })
+    match ev {
+        .Notice(msg) => assert msg == "connection closed"
+        _ => assert false
+    }
+    let missing = apply_core_command(shared, CoreCommand.Disconnect { id: "c1".clone() })
+    match missing {
+        .Failed(_) => ()
+        _ => assert false
+    }
+    std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "core command stop sets stop flag" {
+    provide { std.sys.Host } {
+        let shared = std.sync.Shared.new_mutex<CoreState>(command_test_state())
+        let ev = apply_core_command(shared, CoreCommand.Stop)
+        match ev {
+            .Notice(msg) => assert msg == "stop requested"
+            _ => assert false
+        }
+        let stopping = std.sync.Shared.with_mutex<CoreState, bool>(shared, { mut s: CoreState => s.stop_requested })
+        assert stopping
+        std.sync.Shared.release_mutex(move shared)
+    }
+}

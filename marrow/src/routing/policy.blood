@@ -1,0 +1,124 @@
+namespace marrow
+
+pub struct GroupRoute {
+    pub name: str = ""
+    pub now: str = ""
+}
+
+pub struct RoutePlan {
+    pub rules: Vec<str> = []
+    pub groups: Vec<GroupRoute> = []
+}
+
+pub struct RouteDecision {
+    pub action: str = "direct"
+    pub target: str = "DIRECT"
+    pub rule_type: str = ""
+    pub payload: str = ""
+    pub index: u64 = 0
+}
+
+pub fn route_plan_from_state(state: CoreState) -> RoutePlan {
+    let plan = RoutePlan {}
+    plan.rules = state.config.rules.clone()
+    let groups: Vec<GroupRoute> = []
+    for i in 0..state.groups.len() {
+        let gr = GroupRoute {}
+        gr.name = state.groups[i].name.clone()
+        gr.now = state.groups[i].now.clone()
+        groups.push(gr)
+    }
+    plan.groups = groups
+    plan
+}
+
+pub fn build_route_plan(cfg: Config) -> RoutePlan {
+    let plan = RoutePlan {}
+    plan.rules = cfg.rules.clone()
+    let groups: Vec<GroupRoute> = []
+    for i in 0..cfg.proxy_groups.len() {
+        let g = cfg.proxy_groups[i]
+        let gr = GroupRoute {}
+        gr.name = g.name.clone()
+        if g.proxies.len() > 0 {
+            gr.now = g.proxies[0].clone()
+        } else {
+            gr.now = "DIRECT".clone()
+        }
+        groups.push(gr)
+    }
+    plan.groups = groups
+    plan
+}
+
+fn selected_member(plan: RoutePlan, name: str) -> str {
+    for i in 0..plan.groups.len() {
+        if plan.groups[i].name == name {
+            return plan.groups[i].now.clone()
+        }
+    }
+    ""
+}
+
+fn is_builtin_target(target: str) -> bool {
+    target == "DIRECT" || target == "REJECT"
+}
+
+/// Resolves a rule target through selected proxy groups to a concrete action:
+/// `direct`, `reject`, or `proxy` (a concrete node name not yet implemented in the data plane).
+pub fn resolve_route(plan: RoutePlan, req: Request) -> RouteDecision {
+    let m = evaluate_rules(plan.rules, req)
+    let decision = RouteDecision {}
+    let initial = if m.matched && m.target.len() > 0 {
+        m.target.clone()
+    } else {
+        "DIRECT".clone()
+    }
+    decision.rule_type = m.rule_type.clone()
+    decision.payload = m.payload.clone()
+    decision.index = m.index
+    let current = initial.clone()
+    let hops: u64 = 0
+    while hops < 8 {
+        if current == "DIRECT" {
+            decision.action = "direct".clone()
+            decision.target = "DIRECT".clone()
+            return decision
+        }
+        if current == "REJECT" {
+            decision.action = "reject".clone()
+            decision.target = "REJECT".clone()
+            return decision
+        }
+        let next = selected_member(plan, current)
+        if next.len() == 0 {
+            decision.action = "proxy".clone()
+            decision.target = current.clone()
+            return decision
+        }
+        current = next
+    }
+    decision.action = "proxy".clone()
+    decision.target = initial
+    decision
+}
+
+pub fn request_for_target(target: Target) -> Request {
+    let req = Request {}
+    req.host = target.host.clone()
+    req.port = target.port
+    req.network = "tcp".clone()
+    let h = target.host
+    let ip_like = h.len() > 0
+    for i in 0..h.len() {
+        let b = h.byte(i)
+        let digit = b >= '0' && b <= '9'
+        if !(digit || b == '.' || b == ':') {
+            ip_like = false
+        }
+    }
+    if ip_like {
+        req.dest_ip = h.clone()
+    }
+    req
+}

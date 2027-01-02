@@ -1,0 +1,61 @@
+namespace marrow
+
+/// Group state exposed to an embedded UI/CLI backend.
+pub struct ProxyGroupView {
+    pub name: str = ""
+    pub kind: str = ""
+    pub now: str = ""
+    pub all: Vec<str> = []
+}
+
+/// One live connection for the embedded control plane.
+pub struct ConnectionView {
+    pub id: str = ""
+    pub host: str = ""
+    pub dest_ip: str = ""
+    pub port: u64 = 0
+    pub network: str = ""
+    pub rule: str = ""
+    pub rule_payload: str = ""
+    pub chains: Vec<str> = []
+    pub upload: u64 = 0
+    pub download: u64 = 0
+}
+
+/// Consistent point-in-time view of the core.
+pub struct CoreSnapshot {
+    pub version: str = ""
+    pub mode: str = ""
+    pub mixed_port: u64 = 0
+    pub allow_lan: bool = false
+    pub groups: Vec<ProxyGroupView> = []
+    pub total_proxies: u64 = 0
+    pub connections: Vec<ConnectionView> = []
+    pub active: u64 = 0
+    pub upload_total: u64 = 0
+    pub download_total: u64 = 0
+    pub logs: Vec<LogEntry> = []
+}
+
+pub struct LogEntry {
+    pub level: str = ""
+    pub msg: str = ""
+}
+
+/// Commands accepted directly by an in-process Marrow core.
+pub enum CoreCommand {
+    Select { group: str, node: str }
+    Delay { name: str }
+    Disconnect { id: str }
+    Reload { config: Config }
+    Stop
+}
+
+/// Events emitted by an in-process Marrow core.
+pub enum CoreEvent {
+    Snapshot(CoreSnapshot)
+    Traffic { up: u64, down: u64 }
+    Log(LogEntry)
+    Notice(str)
+    Failed(str)
+}

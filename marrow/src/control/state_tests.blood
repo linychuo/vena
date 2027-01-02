@@ -1,0 +1,83 @@
+namespace marrow
+
+fn test_config() -> Config {
+    let cfg = Config {}
+    cfg.mixed_port = 7890
+    let g = ProxyGroupConfig {}
+    g.name = "PROXY".clone()
+    g.kind = "select".clone()
+    g.proxies = ["HK 01".clone(), "JP 01".clone(), "DIRECT".clone()]
+    cfg.proxy_groups = [g].to_vec()
+    let p = ProxyConfig {}
+    p.name = "HK 01".clone()
+    p.kind = "trojan".clone()
+    p.server = "hk.example".clone()
+    p.port = 443
+    cfg.proxies = [p].to_vec()
+    cfg
+}
+
+test "core state builds groups and snapshot" {
+    let state = core_state_from_config(move test_config())
+    assert state.groups.len() == 1
+    assert state.groups[0].name == "PROXY"
+    assert state.groups[0].kind == "Selector"
+    assert state.groups[0].now == "HK 01"
+    let snap = core_snapshot(state)
+    assert snap.version == "marrow-0.1.0"
+    assert snap.mixed_port == 7890
+    assert snap.groups.len() == 1
+    assert snap.total_proxies == 4
+    assert snap.active == 0
+}
+
+test "core select updates active node and rejects bad input" {
+    let state = core_state_from_config(move test_config())
+    let snap = core_select(mut state, "PROXY", "JP 01")?
+    assert snap.groups[0].now == "JP 01"
+    let state2 = core_state_from_config(move test_config())
+    let bad_group = core_select(mut state2, "MISSING", "DIRECT")
+    assert bad_group.is_err()
+    let state3 = core_state_from_config(move test_config())
+    let bad_member = core_select(mut state3, "PROXY", "MISSING")
+    assert bad_member.is_err()
+}
+
+test "core traffic, connections and log ring" {
+    let state = core_state_from_config(move test_config())
+    core_record_traffic(mut state, 10, 20)
+    core_record_traffic(mut state, 5, 7)
+    assert state.upload_total == 15
+    assert state.download_total == 27
+    let c = ConnectionView {}
+    c.id = "c1".clone()
+    c.host = "example.com".clone()
+    core_add_connection(mut state, move c)
+    assert state.connections.len() == 1
+    core_connection_delta(mut state, "c1", 100u64, 250u64)
+    assert state.connections[0].upload == 100u64
+    assert state.connections[0].download == 250u64
+    assert state.upload_total == 115u64
+    assert state.download_total == 277u64
+    assert core_snapshot(state).active == 1
+    assert core_disconnect(mut state, "c1")
+    assert state.connections.len() == 0
+    assert !core_disconnect(mut state, "c1")
+    for i in 0..600 {
+        core_log(mut state, "info", "line ${i}")
+    }
+    assert state.logs.len() == 512
+    assert state.logs[511].msg == "line 599"
+}
+
+test "core reload replaces rules and keeps valid selection" {
+    let state = core_state_from_config(move test_config())
+    let _ = core_select(mut state, "PROXY", "JP 01")?
+    let cfg2 = test_config()
+    cfg2.rules = ["DOMAIN-SUFFIX,new.test,DIRECT".clone()].to_vec()
+    let snap = core_reload(mut state, move cfg2)
+    assert snap.groups.len() == 1
+    assert snap.groups[0].now == "JP 01"
+    assert state.config.rules.len() == 1
+    assert state.config.rules[0] == "DOMAIN-SUFFIX,new.test,DIRECT"
+}

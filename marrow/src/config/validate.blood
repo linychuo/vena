@@ -1,0 +1,101 @@
+namespace marrow
+
+pub fn proxy_type_supported(kind: str) -> bool {
+    match kind {
+        "socks5" | "http" | "trojan" | "ss" | "shadowsocks" | "vless" | "vmess" | "anytls" | "hysteria2" | "tuic" => true
+        _ => false
+    }
+}
+
+fn group_type_supported(kind: str) -> bool {
+    match kind {
+        "select" | "url-test" | "fallback" | "load-balance" => true
+        _ => false
+    }
+}
+
+pub fn validate_config(cfg: Config) -> ValidationReport {
+    let report = ValidationReport {}
+    if cfg.mixed_port == 0 || cfg.mixed_port > 65535 {
+        report.errors.push("mixed-port must be between 1 and 65535")
+    }
+    if cfg.port > 65535 || cfg.socks_port > 65535 || cfg.redir_port > 65535 || cfg.tproxy_port > 65535 {
+        report.errors.push("port values must be <= 65535")
+    }
+    if cfg.api.external_controller.len() == 0 {
+        report.errors.push("external-controller must not be empty")
+    }
+    if cfg.api.secret.len() == 0 {
+        report.warnings.push("secret is empty; runtime will generate a random loopback secret")
+    }
+
+    let names: Map<str, bool> = Map.new()
+    for i in 0..cfg.proxies.len() {
+        let p = cfg.proxies[i]
+        if p.name.len() == 0 {
+            report.errors.push("proxy at index ${i} has no name")
+        } else if names.contains(p.name) {
+            report.errors.push("duplicate proxy name '${p.name}'")
+        } else {
+            names.insert(p.name.clone(), true)
+        }
+        if p.kind.len() == 0 {
+            report.errors.push("proxy '${p.name}' has no type")
+        } else if !proxy_type_supported(p.kind) {
+            report.warnings.push("proxy '${p.name}' uses unsupported type '${p.kind}'; it will be skipped at runtime")
+        } else if p.server.len() == 0 || p.port == 0 {
+            report.warnings.push("proxy '${p.name}' is missing server or port")
+        }
+    }
+
+    let group_names: Map<str, bool> = Map.new()
+    for i in 0..cfg.proxy_groups.len() {
+        let g = cfg.proxy_groups[i]
+        if g.name.len() == 0 {
+            report.errors.push("proxy-group at index ${i} has no name")
+        } else if group_names.contains(g.name) || names.contains(g.name) {
+            report.errors.push("duplicate proxy or group name '${g.name}'")
+        } else {
+            group_names.insert(g.name.clone(), true)
+        }
+        if !group_type_supported(g.kind) {
+            report.warnings.push("group '${g.name}' uses unsupported type '${g.kind}'")
+        }
+    }
+    for i in 0..cfg.proxy_groups.len() {
+        let g = cfg.proxy_groups[i]
+        for j in 0..g.proxies.len() {
+            let member = g.proxies[j]
+            let builtin = member == "DIRECT" || member == "REJECT" || member == "GLOBAL"
+            if !builtin && !names.contains(member) && !group_names.contains(member) {
+                report.warnings.push("group '${g.name}' references unknown member '${member}'")
+            }
+        }
+    }
+
+    if cfg.rules.len() == 0 {
+        report.warnings.push("no rules configured; traffic will use the fallback policy")
+    }
+    for i in 0..cfg.rules.len() {
+        let rule = cfg.rules[i]
+        if std.text.trim(rule).len() == 0 {
+            report.errors.push("empty rule at index ${i}")
+        } else {
+            let upper = std.text.ascii_upper_str(std.text.trim(rule))
+            let supported = std.text.starts_with(upper, "DOMAIN")
+                || std.text.starts_with(upper, "IP-CIDR")
+                || std.text.starts_with(upper, "MATCH")
+                || std.text.starts_with(upper, "PROCESS-NAME")
+                || std.text.starts_with(upper, "FINAL")
+            if !supported {
+                let at = try { std.text.find(rule, ",")? } catch { _ => rule.len() }
+                let rule_type = rule[0..at].clone()
+                report.warnings.push("rule type '${rule_type}' is not implemented yet; rule will be skipped")
+            }
+        }
+    }
+    if cfg.dns.enable && cfg.dns.listen.len() == 0 {
+        report.warnings.push("dns.enable is true but dns.listen is empty")
+    }
+    report
+}

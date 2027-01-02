@@ -1,0 +1,23 @@
+namespace marrow
+
+test "sha224 known vectors" {
+    let empty = sha224(std.bytes.of_str("").view_of())
+    assert std.enc.hex_str(empty.view_of()) == "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+    let abc = sha224(std.bytes.of_str("abc").view_of())
+    assert std.enc.hex_str(abc.view_of()) == "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+}
+
+test "trojan password hash and request header" {
+    let hash = trojan_password_hash("password")
+    assert hash.len() == 56
+    let target = Target { host: "example.com".clone(), port: 443 }
+    let req = build_trojan_request("password", target, 1u8)?
+    assert req.len() == 56 + 2 + 1 + 1 + 1 + 11 + 2 + 2
+    assert req[56] == 13u8 && req[57] == 10u8
+    assert req[58] == 1u8
+    assert req[59] == 3u8 && req[60] == 11u8
+    assert req[req.len() - 2] == 13u8 && req[req.len() - 1] == 10u8
+    let ip = Target { host: "1.2.3.4".clone(), port: 80 }
+    let req2 = build_trojan_request("password", ip, 1u8)?
+    assert req2[59] == 1u8
+}

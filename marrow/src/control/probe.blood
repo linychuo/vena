@@ -1,0 +1,23 @@
+namespace marrow
+
+/// Measures TCP connect latency to a configured outbound proxy server.
+pub fn probe_outbound_delay(state: std.sync.Shared<std.sync.Mutex<CoreState>>, name: str) -> std.Result<u64, MarrowError> needs {
+    std.sys.Dns,
+    std.sys.Net,
+    std.sys.Clock,
+} {
+    let spec_opt = std.sync.Shared.with_mutex<CoreState, Option<OutboundSpec>>(state, { mut s: CoreState =>
+        lookup_outbound(s, name)
+    })
+    let spec = match spec_opt {
+        .Some(v) => v
+        .None => return .Err(MarrowError { message: "unknown proxy '${name}'" })
+    }
+    let started = std.sys.Clock.now()
+    let fd = dial_direct(spec.server, spec.port)?
+    let finished = std.sys.Clock.now()
+    std.sys.Net.close_quiet(move fd)
+    let elapsed = if finished > started { finished - started } else { 0u64 }
+    let ms = elapsed / 1_000_000u64
+    .Ok(if ms == 0u64 { 1u64 } else { ms })
+}

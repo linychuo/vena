@@ -1,0 +1,135 @@
+namespace marrow
+
+fn close_raw(raw: i32) needs { std.sys.Net, std.os.Libc } {
+    if raw >= 0 {
+        let f = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+fn recv_raw(raw: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> i64 needs { std.sys.Net, std.os.Libc } {
+    let f = std.os.from_raw(raw)
+    let out: i64 = try {
+        std.sys.Net.recv_upto(f, mut dst, max_bytes)?.to_i64()
+    } catch {
+        _ => -1
+    }
+    let _ = std.os.into_raw(move f)
+    out
+}
+
+fn send_all_raw(raw: i32, data: [u8]) -> bool needs { std.sys.Net, std.os.Libc } {
+    if data.len() == 0 {
+        return true
+    }
+    let f = std.os.from_raw(raw)
+    let ok = try {
+        std.sys.Net.send(f, data)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+fn shutdown_raw(raw: i32) needs { std.sys.Net, std.os.Libc } {
+    let f = std.os.from_raw(raw)
+    let _ = try std.sys.Net.shutdown_write(f)
+    let _ = std.os.into_raw(move f)
+}
+
+fn record_relay(state: std.sync.Shared<std.sync.Mutex<CoreState>>, id: str, up: u64, down: u64) {
+    std.sync.Shared.with_mutex<CoreState, ()>(state, { mut s: CoreState =>
+        core_connection_delta(mut s, id, up, down)
+    })
+}
+
+/// Relays bytes between two blocking sockets until both directions reach EOF.
+/// `a_raw` and `b_raw` stay owned by the caller after this returns.
+/// Traffic is accumulated into the shared core state under connection `id`.
+pub fn relay_raw(a_raw: i32, b_raw: i32, state: std.sync.Shared<std.sync.Mutex<CoreState>>, id: str) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return
+    }
+    let tok_a = std.sys.Token { raw: 0u64 }
+    let tok_b = std.sys.Token { raw: 1u64 }
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    let reg_a = try {
+        std.sys.Poll.register(mut poll, a_raw, tok_a, interest)?
+        true
+    } catch {
+        _ => false
+    }
+    let reg_b = try {
+        std.sys.Poll.register(mut poll, b_raw, tok_b, interest)?
+        true
+    } catch {
+        _ => false
+    }
+    if !reg_a || !reg_b {
+        std.sys.Poll.close(mut poll) ?? ()
+        return ()
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let a_open = true
+    let b_open = true
+    let buf = std.bytes.Bytes.with_capacity(16384)
+    loop {
+        if !a_open && !b_open {
+            break
+        }
+        events.clear()
+        let ready = try {
+            std.sys.Poll.wait(mut poll, mut events, .None)?
+        } catch {
+            _ => break
+        }
+        if ready == 0 {
+            continue
+        }
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token.raw == 0u64 && a_open && ev.readable {
+                buf.clear()
+                let n = recv_raw(a_raw, mut buf, 16384)
+                if n > 0 {
+                    if !send_all_raw(b_raw, buf.view_of()) {
+                        break
+                    }
+                    record_relay(state, id, n.to_u64(), 0u64)
+                } else if n == 0 {
+                    a_open = false
+                    shutdown_raw(b_raw)
+                    std.sys.Poll.deregister(mut poll, a_raw) ?? ()
+                    if !b_open {
+                        break
+                    }
+                } else {
+                    break
+                }
+            } else if ev.token.raw == 1u64 && b_open && ev.readable {
+                buf.clear()
+                let n = recv_raw(b_raw, mut buf, 16384)
+                if n > 0 {
+                    if !send_all_raw(a_raw, buf.view_of()) {
+                        break
+                    }
+                    record_relay(state, id, 0u64, n.to_u64())
+                } else if n == 0 {
+                    b_open = false
+                    shutdown_raw(a_raw)
+                    std.sys.Poll.deregister(mut poll, b_raw) ?? ()
+                    if !a_open {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+}

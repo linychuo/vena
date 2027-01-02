@@ -1,0 +1,77 @@
+namespace marrow
+
+test "parse rule variants" {
+    let r1 = parse_rule("DOMAIN-SUFFIX,example.com,PROXY") ?? ParsedRule {}
+    assert r1.kind == "domain-suffix"
+    assert r1.payload == "example.com"
+    assert r1.target == "PROXY"
+    assert !r1.no_resolve
+    let r2 = parse_rule("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve") ?? ParsedRule {}
+    assert r2.kind == "ip-cidr"
+    assert r2.payload == "10.0.0.0/8"
+    assert r2.target == "DIRECT"
+    assert r2.no_resolve
+    let r3 = parse_rule("MATCH,DIRECT") ?? ParsedRule {}
+    assert r3.kind == "match"
+    assert r3.target == "DIRECT"
+    let bad = parse_rule("")
+    assert bad.is_none()
+}
+
+test "domain rules match case-insensitively with labels" {
+    let rules: Vec<str> = [
+        "DOMAIN,exact.example.com,DIRECT",
+        "DOMAIN-SUFFIX,example.org,PROXY",
+        "DOMAIN-KEYWORD,ads,REJECT",
+        "MATCH,DIRECT",
+    ]
+    let r1 = evaluate_rules(rules, Request { host: "EXACT.example.com", dest_ip: "", port: 443 })
+    assert r1.matched
+    assert r1.rule_type == "domain"
+    assert r1.target == "DIRECT"
+    assert r1.index == 0
+    let r2 = evaluate_rules(rules, Request { host: "a.b.example.org", dest_ip: "", port: 443 })
+    assert r2.matched
+    assert r2.rule_type == "domain-suffix"
+    assert r2.target == "PROXY"
+    let r3 = evaluate_rules(rules, Request { host: "notexample.org", dest_ip: "", port: 443 })
+    assert r3.rule_type == "match"
+    assert r3.target == "DIRECT"
+    let r4 = evaluate_rules(rules, Request { host: "ads.tracker.test", dest_ip: "", port: 443 })
+    assert r4.matched
+    assert r4.rule_type == "domain-keyword"
+    assert r4.target == "REJECT"
+}
+
+test "ip-cidr matches ipv4 addresses" {
+    let rules: Vec<str> = [
+        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+        "IP-CIDR,10.0.0.0/8,PROXY",
+        "MATCH,REJECT",
+    ]
+    let r1 = evaluate_rules(rules, Request { host: "", dest_ip: "192.168.1.20", port: 80 })
+    assert r1.matched
+    assert r1.target == "DIRECT"
+    assert r1.no_resolve
+    let r2 = evaluate_rules(rules, Request { host: "", dest_ip: "10.1.2.3", port: 80 })
+    assert r2.matched
+    assert r2.target == "PROXY"
+    let r3 = evaluate_rules(rules, Request { host: "", dest_ip: "8.8.8.8", port: 80 })
+    assert r3.matched
+    assert r3.target == "REJECT"
+}
+
+test "ip-cidr6 matches ipv6 addresses" {
+    let rules: Vec<str> = [
+        "IP-CIDR6,2001:67c:4e8::/48,Bitz Net,no-resolve",
+        "IP-CIDR6,fe80::/10,DIRECT",
+        "MATCH,DIRECT",
+    ]
+    let r1 = evaluate_rules(rules, Request { host: "", dest_ip: "2001:67c:4e8::1", port: 443 })
+    assert r1.matched
+    assert r1.target == "Bitz Net"
+    let r2 = evaluate_rules(rules, Request { host: "", dest_ip: "2001:67c:4e9::1", port: 443 })
+    assert r2.rule_type == "match"
+    let r3 = evaluate_rules(rules, Request { host: "", dest_ip: "fe80::1", port: 443 })
+    assert r3.target == "DIRECT"
+}
