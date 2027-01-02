@@ -48,6 +48,9 @@ pub struct GuiState {
     import_name: str = ""
     tun: bool = false
     tun_pending: bool = false
+    edit_pending: str = ""
+    reload_to: str = ""
+    restart_notice: str = ""
 }
 
 /// What the desktop UI asks the session loop to do after it closes.
@@ -62,6 +65,8 @@ pub struct GuiExit {
     sysproxy: bool = false
     tun: bool = false
     tun_changed: bool = false
+    notice: str = ""
+    reload_to: str = ""
 }
 
 fn clip_text(s: str, max_bytes: u64) -> str {
@@ -261,9 +266,8 @@ fn gui_on(mut s: GuiState, move msg: GuiAction, move cmds: ui.Cmds<GuiAction>) -
             s.exit_requested = true
         }
         .ProfileEdit(id) => {
-            s.edit_to = id.clone()
+            s.edit_pending = id.clone()
             s.app.notice = "opening editor for ${id}…"
-            s.exit_requested = true
         }
         .SetImportUrl(text) => {
             s.import_url = text
@@ -1003,7 +1007,7 @@ fn handle_control_command(cmd: str, mut app: GuiState) -> bool {
 /// Worker messages are drained from `inbox`; UI actions are queued in `outbox` and sent to
 /// `cmd_sink`. The loop is manual so the session keeps ownership of its channels and returns the
 /// final UI state.
-pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, control_path: str, log_path: str, inbox: std.sync.Channel<Msg>, cmd_sink: std.sync.Sink<Command>) -> GuiExit needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
+pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Paths, control_path: str, log_path: str, inbox: std.sync.Channel<Msg>, cmd_sink: std.sync.Sink<Command>) -> GuiExit needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let sh = ui.Window.open(1180.0, 760.0, "Vena", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() {
         return GuiExit { open_failed: true }
@@ -1021,6 +1025,8 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, control_pa
     let empty = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty)
     let app = GuiState { app: initial.clone(), tab: 0u64, tun: tun }
+    let edit_child: std.Option<std.sys.IoChild> = .None
+    let edit_id = ""
     let running = true
     let tick: u64 = 0u64
     while running {
@@ -1118,6 +1124,88 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, control_pa
                 }
             }
         }
+        if app.edit_pending.len() > 0 {
+            let id = app.edit_pending.clone()
+            app.edit_pending = ""
+            if edit_child is .Some(_) {
+                app.app.notice = "an editor is already open"
+                scene.invalidate()
+            } else {
+                match spawn_profile_editor(paths, id.clone()) {
+                    .Ok(child) => {
+                        let old = std.mem.replace(mut edit_child, .Some(child))
+                        match move old {
+                            .Some(prev) => prev.abort(),
+                            .None => ()
+                        }
+                        edit_id = id.clone()
+                        app.app.notice = "editing ${id} in external editor…"
+                        scene.invalidate()
+                    }
+                    .Err(e) => {
+                        app.app.notice = "cannot open editor: ${e}"
+                        scene.invalidate()
+                    }
+                }
+            }
+        }
+        if edit_child is .Some(_) {
+            let current = std.mem.take(mut edit_child)
+            match move current {
+                .Some(child) => {
+                    let maybe_exit: std.Option<std.sys.Exit> = try {
+                        child.try_wait()?
+                    } catch {
+                        _ => .None
+                    }
+                    match maybe_exit {
+                        .Some(exit) => {
+                            let _ = try {
+                                child.close_exit()?
+                            } catch {
+                                _ => std.sys.Exit.Unknown
+                            }
+                            let ok = match exit {
+                                .Code { code } => code == 0u8
+                                .Signal { .. } => false
+                                .Unknown => false
+                            }
+                            if !ok {
+                                app.app.notice = "editor exited with an error (draft kept at ${paths.profiles}/.${edit_id}.yaml.edit)"
+                            } else {
+                                match finish_profile_edit(paths, edit_id.clone(), mihomo.clone()) {
+                                    .Ok(result) => {
+                                        app.app.notice = result.note.clone()
+                                        if result.changed {
+                                            app.restart_notice = result.note.clone()
+                                            app.reload_to = edit_id.clone()
+                                            app.exit_requested = true
+                                        }
+                                    }
+                                    .Err(e) => {
+                                        app.app.notice = "profile edit failed: ${e}"
+                                    }
+                                }
+                            }
+                            edit_id = ""
+                            scene.invalidate()
+                        }
+                        .None => {
+                            let old = std.mem.replace(mut edit_child, .Some(child))
+                            match move old {
+                                .Some(prev) => prev.abort(),
+                                .None => ()
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    match move edit_child {
+        .Some(child) => child.abort(),
+        .None => ()
     }
     GuiExit {
         open_failed: false,
@@ -1130,6 +1218,8 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, control_pa
         sysproxy: app.app.sysproxy,
         tun: app.tun,
         tun_changed: app.tun != tun,
+        notice: app.restart_notice,
+        reload_to: app.reload_to,
     }
 }
 
@@ -1173,4 +1263,155 @@ test "gui tun toggle waits for prerequisite check" {
     assert state.tun_pending
     assert !state.exit_requested
     let _ = out_cmds
+}
+
+test "gui profile edit stays open and queues editor" {
+    let state = GuiState { app: AppState { profile: "demo" } }
+    let cmds = ui.Cmds.new<GuiAction>()
+    let out_cmds = gui_on(mut state, .ProfileEdit("flclash".clone()), move cmds)
+    assert state.edit_pending == "flclash"
+    assert !state.exit_requested
+    let _ = out_cmds
+}
+
+test "gui topbar and navigation actions update state" {
+    let state = GuiState { app: AppState { profile: "demo", sysproxy: false } }
+    let c0 = ui.Cmds.new<GuiAction>()
+    let c1 = gui_on(mut state, .Tab(2u64), move c0)
+    assert state.tab == 2u64
+    let c2 = gui_on(mut state, .Tab(99u64), move c1)
+    assert state.tab == 0u64
+    let c3 = gui_on(mut state, .Hide, move c2)
+    assert state.hide_requested
+    let c4 = gui_on(mut state, .Quit, move c3)
+    assert state.exit_requested
+    let _ = c4
+
+    let on_state = GuiState { app: AppState { profile: "demo" }, tun: true }
+    let d0 = ui.Cmds.new<GuiAction>()
+    let d1 = gui_on(mut on_state, .ToggleTun, move d0)
+    assert !on_state.tun
+    assert on_state.exit_requested
+    let _ = d1
+}
+
+test "gui proxy actions queue commands and update selection" {
+    let snap = sample_snapshot()
+    let state = GuiState { app: AppState { profile: "demo", snap: snap } }
+    let c0 = ui.Cmds.new<GuiAction>()
+    let c1 = gui_on(mut state, .ExpandGroup { index: 1u64 }, move c0)
+    assert state.expanded
+    assert state.group_idx == 1u64
+    assert state.node_idx == 1u64
+    let c2 = gui_on(mut state, .ExpandGroup { index: 1u64 }, move c1)
+    assert !state.expanded
+    let c3 = gui_on(mut state, .PickNode { group: 1u64, node: 2u64 }, move c2)
+    assert state.outbox.len() == 1u64
+    assert std.text.contains(state.app.notice, "Japan 01")
+    state.outbox.clear()
+    let c4 = gui_on(mut state, .TestNode { name: "Japan 01".clone() }, move c3)
+    assert state.outbox.len() == 1u64
+    assert std.text.contains(state.app.notice, "Japan 01")
+    state.outbox.clear()
+    let c5 = gui_on(mut state, .Disconnect { id: "conn-1".clone() }, move c4)
+    assert state.outbox.len() == 1u64
+    assert state.app.notice == "closing connection…"
+    let _ = c5
+}
+
+test "gui connection and log actions update filters and lists" {
+    let rows: Vec<LogRow> = [
+        LogRow { level: "info", msg: "started" },
+        LogRow { level: "warning", msg: "test" },
+    ].to_vec()
+    let state = GuiState { app: AppState { profile: "demo", logs: rows } }
+    let c0 = ui.Cmds.new<GuiAction>()
+    let c1 = gui_on(mut state, .SelectConnection { index: 3u64 }, move c0)
+    assert state.conn_selected == 3u64
+    let c2 = gui_on(mut state, .ConnFilter("example".clone()), move c1)
+    assert state.conn_filter == "example"
+    assert state.conn_selected == 0u64
+    let c3 = gui_on(mut state, .LogFilter("warn".clone()), move c2)
+    assert state.log_filter == "warn"
+    let c4 = gui_on(mut state, .ClearLogs, move c3)
+    assert state.app.logs.len() == 0u64
+    let _ = c4
+}
+
+test "gui profile actions cover switch refresh and import" {
+    let profiles: Vec<ProfileEntry> = [
+        ProfileEntry { id: "demo", active: true, url: "", updated: "" },
+        ProfileEntry { id: "local", active: false, url: "https://example.invalid/sub", updated: "2027-01-01" },
+    ].to_vec()
+    let state = GuiState { app: AppState { profile: "demo", profiles: profiles } }
+    let c0 = ui.Cmds.new<GuiAction>()
+    let c1 = gui_on(mut state, .ProfileSwitch("demo".clone()), move c0)
+    assert state.switch_to.len() == 0u64
+    assert state.app.notice == "already active: demo"
+    let c2 = gui_on(mut state, .ProfileSwitch("local".clone()), move c1)
+    assert state.switch_to == "local"
+    assert state.exit_requested
+    state.exit_requested = false
+    state.switch_to = ""
+    let c3 = gui_on(mut state, .ProfileRefresh("local".clone()), move c2)
+    assert state.refresh_to == "local"
+    assert state.switch_to == "local"
+    assert state.exit_requested
+    let _ = c3
+
+    let importing = GuiState { app: AppState { profile: "demo" } }
+    let i0 = ui.Cmds.new<GuiAction>()
+    let i1 = gui_on(mut importing, .SetImportUrl("https://example.invalid/sub".clone()), move i0)
+    assert importing.import_url.len() > 0u64
+    let i2 = gui_on(mut importing, .SetImportName("mine".clone()), move i1)
+    assert importing.import_name == "mine"
+    let i3 = gui_on(mut importing, .SetImportPath("~/config.yaml".clone()), move i2)
+    assert importing.import_path == "~/config.yaml"
+    let i4 = gui_on(mut importing, .SubmitImportUrl, move i3)
+    assert importing.import_path.len() == 0u64
+    assert importing.exit_requested
+    importing.exit_requested = false
+    let i5 = gui_on(mut importing, .SetImportUrl("".clone()), move i4)
+    let i6 = gui_on(mut importing, .SubmitImportUrl, move i5)
+    assert !importing.exit_requested
+    let i7 = gui_on(mut importing, .SetImportPath("".clone()), move i6)
+    let i8 = gui_on(mut importing, .SubmitImportPath, move i7)
+    assert !importing.exit_requested
+    let i9 = gui_on(mut importing, .SetImportPath("~/config.yaml".clone()), move i8)
+    let i10 = gui_on(mut importing, .SubmitImportPath, move i9)
+    assert importing.import_url.len() == 0u64
+    assert importing.exit_requested
+    let _ = i10
+}
+
+test "gui worker messages update app state" {
+    let state = GuiState { app: AppState { profile: "demo" } }
+    assert apply_worker_msg(mut state, .Notice("hello".clone()))
+    assert state.app.notice == "hello"
+    assert apply_worker_msg(mut state, .ProxyState(true))
+    assert state.app.sysproxy
+    assert apply_worker_msg(mut state, .Failed("boom".clone()))
+    assert state.app.status == "error"
+    let ok = apply_worker_msg(mut state, .Data(sample_snapshot()))
+    assert ok
+    assert state.app.status == "ok"
+    let _ = apply_worker_msg(mut state, .Traffic { up: 10u64, down: 20u64 })
+    assert state.app.live_up == 10u64
+    assert state.app.live_down == 20u64
+    assert state.app.traffic_history.len() == 1u64
+    let _ = apply_worker_msg(mut state, .Log(LogRow { level: "info".clone(), msg: "hi".clone() }))
+    assert state.app.logs.len() == 1u64
+    let rows: Vec<ConnectionRow> = [ConnectionRow { id: "c1".clone(), host: "example.com".clone(), port: 443u64 }].to_vec()
+    let _ = apply_worker_msg(mut state, .Connections { rows: rows, active: 1u64, upload_total: 5u64, download_total: 6u64 })
+    assert state.app.snap.connections.len() == 1u64
+    assert state.app.snap.download_total == 6u64
+    assert !apply_worker_msg(mut state, .WsPing)
+}
+
+test "gui renders expanded proxies with node test buttons" {
+    let state = GuiState { app: AppState { snap: sample_snapshot(), status: "ok", profile: "demo" }, tab: 1u64, expanded: true, group_idx: 1u64, node_idx: 2u64 }
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<GuiAction>(512u64, 1180.0, 760.0)
+    let k = w.step_with(state, mut sh, ui.OutlineText {}, gui_draw)
+    assert !(k is ui.engine.FrameKind.Idle)
 }

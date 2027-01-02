@@ -151,5 +151,5 @@ VK_ICD_FILENAMES=/path/to/lvp_icd.x86_64.json VK_DRIVER_FILES=/path/to/lvp_icd.x
 
 - Linux 桌面功能最完整；macOS/Windows 系统代理代码未在对应系统验证，托盘和安装包仅针对 Linux
 - 全局快捷键在 X11 和 Hyprland 可用；其他 Wayland 合成器需要用户按 `vena shortcuts` 配置（应用无法自行抢占全局按键）
-- YAML 编辑仍调用外部 `$VISUAL`/`$EDITOR` + `mihomo -t`，GUI 内没有内置多行编辑器
+- YAML 编辑仍调用外部 `$VISUAL`/`$EDITOR` + `mihomo -t`；GUI 会在独立终端窗口打开编辑器并保持主窗口打开，没有内置多行编辑器
 - 构建时 GUI 的原生头文件/sysroot 配置较繁琐（见 `scripts/setup-linux-gui.sh`）

@@ -88,6 +88,8 @@ struct SessionOutcome {
     import_name: str = ""
     tun: bool = false
     tun_changed: bool = false
+    notice: str = ""
+    reload_to: str = ""
 }
 
 fn run_session(opts: Options, paths: Paths, label: str, initial_notice: str) -> std.Result<SessionOutcome, str> needs {
@@ -187,6 +189,8 @@ fn run_session(opts: Options, paths: Paths, label: str, initial_notice: str) -> 
     let sysproxy = false
     let tun_now = opts.tun
     let tun_changed = false
+    let notice = ""
+    let reload_to = ""
     let gui_error = ""
     scope {
         let scope_tok = std.tasks.scope_token()
@@ -207,7 +211,7 @@ fn run_session(opts: Options, paths: Paths, label: str, initial_notice: str) -> 
             live_worker(2u64, opts.controller_port, secret.clone(), move task_sink)
         }
         let control_path = "${paths.home}/control"
-        let g = run_gui(state, label.clone(), opts.tun, opts.mihomo.clone(), control_path, paths.log.clone(), inbox, cmd_sink)
+        let g = run_gui(state, label.clone(), opts.tun, opts.mihomo.clone(), paths, control_path, paths.log.clone(), inbox, cmd_sink)
         if g.open_failed {
             gui_error = "cannot open the Vena GUI window (check display and Vulkan driver)"
         } else {
@@ -221,6 +225,8 @@ fn run_session(opts: Options, paths: Paths, label: str, initial_notice: str) -> 
             sysproxy = g.sysproxy
             tun_now = g.tun
             tun_changed = g.tun_changed
+            notice = g.notice
+            reload_to = g.reload_to
         }
         std.sync.Channel.close(inbox)
         std.sync.Channel.close(cmd_inbox)
@@ -255,6 +261,8 @@ fn run_session(opts: Options, paths: Paths, label: str, initial_notice: str) -> 
         import_name: import_name,
         tun: tun_now,
         tun_changed: tun_changed,
+        notice: notice,
+        reload_to: reload_to,
     })
 }
 
@@ -292,7 +300,7 @@ fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
         }
         let outcome = match run_session(opts, paths, label, pending_notice.clone()) {
             .Ok(o) => {
-                pending_notice = ""
+                pending_notice = o.notice.clone()
                 rollback_tun = false
                 o
             }
@@ -383,6 +391,11 @@ fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
                     continue
                 }
             }
+        }
+        if outcome.reload_to.len() > 0 {
+            let rid = outcome.reload_to.clone()
+            let _ = write_active(paths, rid) catch { _ => () }
+            continue
         }
         if outcome.switch_to.len() == 0 {
             return .Ok(0)

@@ -61,9 +61,13 @@ fn run_editor(program: str, args: Vec<str>) -> std.Result<std.sys.Exit, str> nee
     .Ok(exit)
 }
 
-/// Edits a profile in a temporary copy, validates it with `mihomo -t`, then replaces the
-/// original only when validation passes. A failed edit is kept at `profiles/.<id>.yaml.edit`.
-pub fn edit_profile(paths: Paths, id: str, mihomo: str) -> std.Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+pub struct EditResult {
+    changed: bool = false
+    note: str = ""
+}
+
+/// Creates (or keeps) the temporary draft copy used while editing a profile.
+pub fn prepare_profile_edit(paths: Paths, id: str) -> std.Result<str, str> needs { std.sys.Fs } {
     if !valid_id(id) {
         return .Err("invalid profile id '$id'")
     }
@@ -77,11 +81,6 @@ pub fn edit_profile(paths: Paths, id: str, mihomo: str) -> std.Result<str, str> 
     if !src_exists {
         return .Err("profile '$id' does not exist")
     }
-    let old_text = try {
-        std.sys.Fs.read_text(source)?
-    } catch {
-        _ => return .Err("cannot read $source")
-    }
     let temp_exists = try {
         std.sys.Fs.exists(temp)?
     } catch {
@@ -94,6 +93,148 @@ pub fn edit_profile(paths: Paths, id: str, mihomo: str) -> std.Result<str, str> 
             _ => return .Err("cannot create edit copy at $temp")
         }
     }
+    .Ok(temp)
+}
+
+/// Validates an edited draft with `mihomo -t` and replaces the original only on success.
+pub fn finish_profile_edit(paths: Paths, id: str, mihomo: str) -> std.Result<EditResult, str> needs { std.sys.Fs, std.sys.Process } {
+    let source = "${paths.profiles}/${id}.yaml"
+    let temp = "${paths.profiles}/.${id}.yaml.edit"
+    let old_text = try {
+        std.sys.Fs.read_text(source)?
+    } catch {
+        _ => return .Err("cannot read $source")
+    }
+    let new_text = try {
+        std.sys.Fs.read_text(temp)?
+    } catch {
+        _ => return .Err("cannot read edited draft at $temp")
+    }
+    if new_text == old_text {
+        let _ = std.sys.Fs.remove(temp) catch { _ => () }
+        return .Ok(EditResult { changed: false, note: "profile '$id' unchanged" })
+    }
+    match validate_profile(paths, temp, mihomo) {
+        .Ok(_) => ()
+        .Err(e) => return .Err("$e: $temp (draft kept; fix it and run 'vena edit $id' again)")
+    }
+    try {
+        let _ = std.sys.Fs.write_atomic("${source}.bak", std.bytes.of_str(old_text))?
+    } catch {
+        _ => ()
+    }
+    try {
+        let _ = std.sys.Fs.write_atomic(source, std.bytes.of_str(new_text))?
+    } catch {
+        _ => return .Err("cannot replace $source; draft kept at $temp")
+    }
+    let _ = std.sys.Fs.remove(temp) catch { _ => () }
+    .Ok(EditResult { changed: true, note: "profile '$id' updated and validated" })
+}
+
+fn is_terminal_editor(program: str) -> bool {
+    let names = ["vi", "vim", "nvim", "hx", "helix", "nano", "micro", "ne", "pico", "joe", "mcedit", "kak", "less"]
+    for i in 0..names.len() {
+        if std.text.contains(program, names[i]) {
+            return true
+        }
+    }
+    false
+}
+
+fn terminal_separator(program: str) -> Vec<str> {
+    let args: Vec<str> = []
+    if std.text.contains(program, "wezterm") {
+        args.push("start")
+        args.push("--")
+    } else if std.text.contains(program, "foot") || std.text.contains(program, "gnome-terminal") {
+        args.push("--")
+    } else {
+        args.push("-e")
+    }
+    args
+}
+
+fn try_spawn_editor(cmd: std.sys.Command) -> std.Option<std.sys.IoChild> needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        _ => return .None
+    }
+    .Some(child)
+}
+
+/// Spawns the configured editor in a separate terminal window so the GUI can stay open.
+pub fn spawn_profile_editor(paths: Paths, id: str) -> std.Result<std.sys.IoChild, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let temp = prepare_profile_edit(paths, id)?
+    let editor = editor_command()
+    let argv = std.text.split_whitespace(editor)
+    if argv.len() == 0 {
+        return .Err("no editor configured (set EDITOR or VISUAL)")
+    }
+    let editor_program = argv[0].clone()
+    let editor_args: Vec<str> = []
+    for i in 1..argv.len() {
+        editor_args.push(argv[i].clone())
+    }
+    editor_args.push(temp.clone())
+    if !is_terminal_editor(editor_program) {
+        let cmd = std.sys.command(editor_program.clone())
+        for i in 0..editor_args.len() {
+            std.sys.arg(mut cmd, editor_args[i].clone())
+        }
+        match try_spawn_editor(cmd) {
+            .Some(child) => return .Ok(child)
+            .None => return .Err("cannot start editor '$editor_program'")
+        }
+    }
+    let terms: Vec<str> = []
+    match std.sys.Env.var("TERMINAL") {
+        .Some(t) => {
+            if t.len() > 0 { terms.push(t) }
+        }
+        .None => ()
+    }
+    for c in ["kitty", "alacritty", "foot", "wezterm", "konsole", "gnome-terminal", "xterm"] {
+        terms.push(c.clone())
+    }
+    for i in 0..terms.len() {
+        let parts = std.text.split_whitespace(terms[i])
+        if parts.len() == 0 {
+            continue
+        }
+        let term_program = parts[0].clone()
+        let cmd = std.sys.command(term_program.clone())
+        for j in 1..parts.len() {
+            std.sys.arg(mut cmd, parts[j].clone())
+        }
+        let sep = terminal_separator(term_program)
+        for j in 0..sep.len() {
+            std.sys.arg(mut cmd, sep[j].clone())
+        }
+        std.sys.arg(mut cmd, editor_program.clone())
+        for j in 0..editor_args.len() {
+            std.sys.arg(mut cmd, editor_args[j].clone())
+        }
+        match try_spawn_editor(cmd) {
+            .Some(child) => return .Ok(child)
+            .None => ()
+        }
+    }
+    .Err("no terminal emulator found for '$editor_program' (set VISUAL, EDITOR or TERMINAL)")
+}
+
+/// Edits a profile in a temporary copy, validates it with `mihomo -t`, then replaces the
+/// original only when validation passes. A failed edit is kept at `profiles/.<id>.yaml.edit`.
+pub fn edit_profile(paths: Paths, id: str, mihomo: str) -> std.Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let temp = prepare_profile_edit(paths, id)?
     let editor = editor_command()
     let argv = std.text.split_whitespace(editor)
     if argv.len() == 0 {
@@ -117,29 +258,9 @@ pub fn edit_profile(paths: Paths, id: str, mihomo: str) -> std.Result<str, str> 
     if !ok {
         return .Err("editor exited with an error (draft kept at $temp)")
     }
-    let new_text = try {
-        std.sys.Fs.read_text(temp)?
-    } catch {
-        _ => return .Err("cannot read edited draft at $temp")
+    match finish_profile_edit(paths, id, mihomo) {
+        .Ok(r) => .Ok(r.note)
+        .Err(e) => .Err(e)
     }
-    if new_text == old_text {
-        let _ = std.sys.Fs.remove(temp) catch { _ => () }
-        return .Ok("profile '$id' unchanged")
-    }
-    match validate_profile(paths, temp, mihomo) {
-        .Ok(_) => ()
-        .Err(e) => return .Err("$e: $temp (draft kept; fix it and run 'vena edit $id' again)")
-    }
-    try {
-        let _ = std.sys.Fs.write_atomic("${source}.bak", std.bytes.of_str(old_text))?
-    } catch {
-        _ => ()
-    }
-    try {
-        std.sys.Fs.write_atomic(source, std.bytes.of_str(new_text))?
-    } catch {
-        _ => return .Err("cannot replace $source; draft kept at $temp")
-    }
-    let _ = std.sys.Fs.remove(temp) catch { _ => () }
-    .Ok("profile '$id' updated and validated")
 }
+
