@@ -62,6 +62,25 @@ vena rm <id>                # 删除 profile
 - Vena GUI 启动后自动拉起同目录/`bin`/`/usr/bin` 下的 `vena-tray`；托盘进程用 `flock` 保证单实例
 - 安装包附带 `/etc/xdg/autostart/vena-tray.desktop`，登录时自动启动托盘
 
+## 安装
+
+GitHub Releases 提供 Linux x86_64 安装包（`.deb`、`.rpm`、`vena-<ver>-linux-x86_64.tar.gz` 与 `SHA256SUMS.txt`）：
+
+```sh
+sudo dpkg -i vena_0.1.1_amd64.deb      # Debian/Ubuntu
+sudo rpm -i vena-0.1.1-1.x86_64.rpm    # Fedora/RHEL
+```
+
+NixOS 用户（或 Nix + Home Manager）可直接使用 `linychuo/nix-packages` flake 中的预构建包，CI 会构建并推送到 Cachix：
+
+```nix
+inputs.nix-packages.url = "github:linychuo/nix-packages";
+# 在 home-manager / nixos 配置中：
+nixPackages.packages.x86_64-linux.vena
+```
+
+该 Nix 包内含 `vena`、`vena-tray`、图标，并通过 nixpkgs 提供 `mihomo`。
+
 ## 构建与运行
 
 需要：
