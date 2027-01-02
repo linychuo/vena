@@ -266,6 +266,11 @@ fn run_session(opts: Options, paths: Paths, label: str, initial_notice: str) -> 
     })
 }
 
+fn signal_tray_quit(home: str) needs { std.sys.Fs } {
+    let path = "${home}/control.quit"
+    let _ = try { std.sys.write_text(path, "quit")?; true } catch { _ => false }
+}
+
 fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
     http.Client,
     http.HostLookup,
@@ -285,6 +290,7 @@ fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
     ensure_home(opts.home.clone())
     let paths = make_paths(opts)
     ensure_profile_dirs(paths)
+    defer signal_tray_quit(paths.home.clone())
     let using_external = opts.config.len() > 0
     let pending_notice = ""
     let rollback_tun = false

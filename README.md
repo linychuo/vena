@@ -13,9 +13,9 @@ Vena 现在只提供原生桌面 GUI（Blood `pkg/ui`），不再包含 TUI。
 - **Connections**：实时连接列表（WebSocket `/connections`），目标、端口、网络、规则、链路、上下行流量，筛选、详情面板和断开连接（`DELETE /connections/{id}`）
 - **Logs**：实时日志（WebSocket `/logs`），级别着色、过滤和清空
 - **Profiles**：profile 列表、切换（自动重启 mihomo）、订阅刷新、外部编辑器编辑、导入订阅 URL 或本地配置文件
-- 顶栏：当前 profile、连接状态、mihomo 模式、版本、系统代理开关、TUN 开关、隐藏到托盘、退出
+- 顶栏：当前 profile、连接状态、mihomo 模式、版本、系统代理开关、TUN 开关、隐藏到托盘、退出（停止 Vena/mihomo 并关闭托盘图标）
 - 关闭窗口（右上角 ×）会隐藏到托盘而不是退出；Vena 和 mihomo 继续在后台运行
-- 托盘菜单：显示 Vena（重新打开窗口，未运行时自动拉起）、切换系统代理、退出 Vena
+- 托盘菜单：显示 Vena（重新打开窗口，未运行时自动拉起）、切换系统代理、退出 Vena（同时退出托盘进程）
 - 托盘控制走 `<home>/control` 小文件：`show`、`proxy`、`quit`、`tab N`；Vena GUI 每约 250 ms 检查一次
 
 ### CLI（辅助管理）
@@ -60,7 +60,7 @@ vena rm <id>                # 删除 profile
   - Hyprland 会话启动时 `hyprctl keyword bind` 动态注册同样快捷键，退出时 `unbind`
   - 其他 Wayland 合成器：运行 `vena shortcuts` 按提示把绑定写入合成器配置（控制文件路径需与 `--home`/`XDG_CONFIG_HOME` 一致）
 - Vena GUI 启动后自动拉起同目录/`bin`/`/usr/bin` 下的 `vena-tray`；托盘进程用 `flock` 保证单实例
-- 安装包附带 `/etc/xdg/autostart/vena-tray.desktop`，登录时自动启动托盘
+- 不随系统登录自启动；需要时手动启动 Vena（或从应用菜单启动），退出 Vena 时托盘一起退出
 
 ## 安装
 
@@ -128,7 +128,7 @@ VK_ICD_FILENAMES=/path/to/lvp_icd.x86_64.json VK_DRIVER_FILES=/path/to/lvp_icd.x
 
 ## 打包
 
-- `scripts/package-deb.sh 0.1.0 amd64`：生成 `build/deb/vena_0.1.0_amd64.deb`，包含 `vena`、`vena-tray`、`mihomo`、图标、桌面入口、托盘自启动项和 README
+- `scripts/package-deb.sh 0.1.0 amd64`：生成 `build/deb/vena_0.1.0_amd64.deb`，包含 `vena`、`vena-tray`、`mihomo`、图标、桌面入口和 README
 - `scripts/package-rpm.sh 0.1.0 x86_64`：用 `rpmbuild` 生成 RPM（`nix-shell -p rpm --run ...`）
 - `scripts/package-appimage.sh 0.1.0 x86_64`：打包 AppDir/AppImage（需要 `appimagetool`，会复制非 glibc 依赖库；Vulkan ICD 仍由宿主驱动提供）
 - macOS DMG / Windows 安装包与代码签名、Android/iOS 客户端：尚未实现；Blood `pkg/ui` 本身有 Android/iOS 入口，但当前仓库没有对应的构建机/SDK/签名配置

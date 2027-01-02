@@ -24,7 +24,9 @@
 #include <unistd.h>
 
 static char control_path[4096];
+static char tray_control_path[4200];
 static char icon_path[4096];
+static gboolean on_term(gpointer data);
 static AppIndicator *indicator = NULL;
 static Display *xdpy = NULL;
 static Window xroot = 0;
@@ -82,6 +84,7 @@ static void on_quit(GtkMenuItem *item, gpointer data) {
     (void)item;
     (void)data;
     send_command("quit");
+    on_term(NULL);
 }
 
 static void resolve_default_control(void) {
@@ -157,6 +160,22 @@ static gboolean on_term(gpointer data) {
     }
     gtk_main_quit();
     return G_SOURCE_REMOVE;
+}
+
+static gboolean check_tray_quit(gpointer data) {
+    (void)data;
+    if (!tray_control_path[0]) return G_SOURCE_REMOVE;
+    FILE *f = fopen(tray_control_path, "r");
+    if (!f) return G_SOURCE_CONTINUE;
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n >= 4 && strncmp(buf, "quit", 4) == 0) {
+        remove(tray_control_path);
+        on_term(NULL);
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
 }
 
 static void setup_hyprland_hotkeys(void) {
@@ -251,6 +270,8 @@ int main(int argc, char **argv) {
         resolve_default_control();
     }
     if (!icon_path[0]) resolve_icon();
+    snprintf(tray_control_path, sizeof(tray_control_path), "%s.quit", control_path);
+    remove(tray_control_path);
 
     /* One tray icon per session; the lock file lives next to the control file. */
     char lock_path[4200];
@@ -294,6 +315,7 @@ int main(int argc, char **argv) {
 
     g_unix_signal_add(SIGTERM, on_term, NULL);
     g_unix_signal_add(SIGINT, on_term, NULL);
+    g_timeout_add(150, check_tray_quit, NULL);
     gtk_main();
 
     if (lock_fd >= 0) close(lock_fd);

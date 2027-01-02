@@ -1014,6 +1014,8 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Pat
     }
     defer sh.close()
     let _ = try { std.sys.write_text(control_path.clone(), "")?; true } catch { _ => false }
+    let tray_quit_path = "${control_path}.quit"
+    let _ = try { std.sys.write_text(tray_quit_path.clone(), "")?; true } catch { _ => false }
     let tray_child = start_tray(control_path.clone(), log_path.clone())
     defer {
         match move tray_child {
