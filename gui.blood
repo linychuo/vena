@@ -63,6 +63,7 @@ pub struct GuiState {
     editor_profile: str = ""
     editor_original: str = ""
     editor_error: str = ""
+    editor_reveal_y: f32 = -1.0
     editor_gen: u64 = 0
     save_requested: bool = false
     delete_pending: str = ""
@@ -100,6 +101,27 @@ fn clip_text(s: str, max_bytes: u64) -> str {
         return "…"
     }
     "${s[0..cut].clone()}…"
+}
+
+/// Number of newlines before `at`, used to approximate the caret's display row
+/// while the editor itself no longer scrolls (it is wrapped in a scroll view
+/// because `View.editor` does not wire mouse-wheel scrolling yet).
+fn caret_line(text: str, at: u64) -> u64 {
+    let line = 0u64
+    let i = 0u64
+    while i < at && i < text.len() {
+        if text.byte(i) == 10u8 {
+            line += 1u64
+        }
+        i += 1u64
+    }
+    line
+}
+
+/// Stable id of the scroll view around the YAML editor. The path mirrors the
+/// group keys in `gui_draw` / `gui_draw_editor`.
+fn editor_scroll_id() -> ui.Id {
+    ui.key("root").child("body").child("content").child("editor").child("editor-scroll")
 }
 
 fn profile_idle_text(s: GuiState) -> str {
@@ -294,10 +316,14 @@ fn gui_on(mut s: GuiState, move msg: GuiAction, move cmds: ui.Cmds<GuiAction>) -
         }
         .EditorChange(change) => {
             s.editor_error = ""
+            let at = change.change.selection.caret
             let current = std.mem.take(mut s.editor_doc)
             match move current {
                 .Some(doc) => {
                     let _ = doc.apply_change(change)
+                    // The editor is content-height inside a scroll view; keep the
+                    // caret visible ourselves (roughly one 16 pt line per row).
+                    s.editor_reveal_y = caret_line(doc.text(), at).to_f32() * 16.0 - 64.0
                     let old = std.mem.replace(mut s.editor_doc, .Some(doc))
                     match move old {
                         .Some(_) => ()
@@ -318,6 +344,7 @@ fn gui_on(mut s: GuiState, move msg: GuiAction, move cmds: ui.Cmds<GuiAction>) -
             s.editor_profile = ""
             s.editor_original = ""
             s.editor_error = ""
+            s.editor_reveal_y = -1.0
             s.save_requested = false
             s.app.notice = "editor closed"
         }
@@ -1015,9 +1042,14 @@ fn gui_draw_editor(s: GuiState, mut v: ui.View<GuiAction>, t: ui.Theme) {
                     v.spacer("spacer", .Fill, .Fill)
                     v.text("lines", "${doc.line_count()} lines", mono_st)
                 })
-                v.editor("editor", "YAML", doc, owner, ui.EditorSpec { w: .Fill, h: .Fill, font: .Some(ui.Font.sized(13.0, ui.FACE_MONO)) }) { move c =>
-                    .EditorChange(move c)
-                }
+                // `View.editor` still has no internal wheel scrolling in Blood
+                // v0.0.30, so host it content-height inside a scroll view and
+                // keep the caret revealed from the session loop.
+                v.scroll("editor-scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                    v.editor("editor", "YAML", doc, owner, ui.EditorSpec { w: .Fill, h: .Hug, font: .Some(ui.Font.sized(13.0, ui.FACE_MONO)) }) { move c =>
+                        .EditorChange(move c)
+                    }
+                })
             }
         }
         v.row("actions", ui.Box { gap: 8.0, align: .Center }, |mut v| {
@@ -1231,6 +1263,7 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Pat
                                 app.editor_profile = id.clone()
                                 app.editor_original = text.clone()
                                 app.editor_error = ""
+                                app.editor_reveal_y = 0.0
                                 app.save_requested = false
                                 app.tab = 4u64
                                 app.app.notice = "editing ${id} · save validates with mihomo"
@@ -1363,6 +1396,11 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Pat
                     }
                 }
             }
+        }
+        if app.editor_open && app.editor_reveal_y >= 0.0 {
+            let reveal_y = app.editor_reveal_y
+            app.editor_reveal_y = -1.0
+            let _ = scene.set_host_scroll(editor_scroll_id(), reveal_y, ui.HostScroll.Settled, std.perf.now_ns())
         }
         if app.exit_requested {
             running = false
@@ -1754,6 +1792,36 @@ test "gui renders built-in editor headlessly" {
     let w = ui.Scene.open<GuiAction>(4096u64, 1180.0, 760.0)
     let k = w.step_with(state, mut sh, ui.OutlineText {}, gui_draw)
     assert !(k is ui.engine.FrameKind.Idle)
+}
+
+test "gui built-in editor scroll view follows the caret" {
+    let text = ""
+    for _ in 0u64..200u64 { text.push("line\n") }
+    let .Some(doc) = ui.SharedDocument.new(ui.key("editor-scroll-test-doc"), move text, ui.doc.HistoryLimit {}, 2u64) else {
+        assert false
+        return
+    }
+    let .Some(owner) = doc.mount(ui.key("editor-scroll-test-pane"), 1u64) else {
+        assert false
+        return
+    }
+    let state = GuiState {
+        app: AppState { snap: sample_snapshot(), status: "ok", profile: "demo" },
+        tab: 4u64,
+        editor_open: true,
+        editor_doc: .Some(doc),
+        editor_owner: .Some(owner),
+        editor_profile: "demo".clone(),
+        editor_original: "line\n".clone(),
+    }
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<GuiAction>(4096u64, 1180.0, 760.0)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, gui_draw)
+    let sid = editor_scroll_id()
+    assert w.rect_of(sid) is .Some(_)
+    let _ = w.set_host_scroll(sid, 160.0, ui.HostScroll.Settled, 0u64)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, gui_draw)
+    assert w.scroll_of(sid) > 0.0
 }
 
 test "gui profile delete confirmation queues removal" {

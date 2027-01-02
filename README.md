@@ -161,6 +161,7 @@ VK_ICD_FILENAMES=/path/to/lvp_icd.x86_64.json VK_DRIVER_FILES=/path/to/lvp_icd.x
 - Linux 桌面功能最完整；macOS/Windows 系统代理代码未在对应系统验证，托盘和安装包仅针对 Linux
 - 全局快捷键在 X11、Hyprland 和支持 GlobalShortcuts portal 的 Wayland 合成器上自动注册；其余 Wayland 合成器需要按 `vena shortcuts` 手动配置
 - YAML 编辑默认使用内置编辑器，也可通过 External 按钮继续调用 `$VISUAL`/`$EDITOR` + `mihomo -t`
+- Blood v0.0.30 的 `View.editor` 尚未内置鼠标滚轮滚动（上游 [#14703](https://github.com/anomalyco/blood/issues/14703)）；Vena 暂时把编辑器放进外层滚动容器，并按光标行号近似跟随。软换行的长行跟随可能不精确，等上游实现后会移除这层包装
 - TUN 仍需一次交互式 root 授权（`vena tun-setup`），且仅支持 Linux
 - macOS/Windows 安装包、移动端和 AppImage 仍未实际构建验证；真实 GPU/Vulkan 与托盘 C 代码仍以 Linux 手动验收为主
 - 构建时 GUI 的原生头文件/sysroot 配置仍依赖脚本（`scripts/build-all.sh` / `shell.nix` 已简化入口）
