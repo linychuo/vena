@@ -71,11 +71,10 @@ jobs:
         run: |
           set -eu
           export PATH="$HOME/.local/blood:$PATH"
-          ./scripts/get-mihomo.sh
           ./scripts/setup-linux-gui.sh /tmp/vena-sysroot
           cp /tmp/vena-sysroot/lib/libwgpu_native.so bin/libwgpu_native.so
           ./scripts/build-tray.sh
-          BLOOD_CPU=generic BLOOD_CC=/tmp/vena-sysroot/bin/wgpu-clang blood build -o vena
+          BLOOD_CPU=generic BLOOD_CC=/tmp/vena-sysroot/bin/wgpu-clang blood build vena.main -o vena
 
       - name: Check and test
         run: |
