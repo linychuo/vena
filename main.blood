@@ -572,7 +572,8 @@ fn cmd_proxy(opts: Options) -> std.Result<u8, str> needs { std.sys.Env, std.sys.
     .Ok(0)
 }
 
-fn cmd_shortcuts(_opts: Options) -> std.Result<u8, str> needs { std.sys.Stdio } {
+fn cmd_shortcuts(opts: Options) -> std.Result<u8, str> needs { std.sys.Stdio } {
+    let control = "${opts.home}/control"
     sayln("Vena global shortcut setup")
     sayln("")
     sayln("X11 desktop:")
@@ -582,10 +583,10 @@ fn cmd_shortcuts(_opts: Options) -> std.Result<u8, str> needs { std.sys.Stdio } 
     sayln("Wayland / Hyprland / Sway (apps cannot grab global keys directly):")
     sayln("  Add these binds to your compositor configuration:")
     sayln("")
-    sayln("  bind = SUPER SHIFT, V, exec, sh -c 'printf show > \"$$HOME/.config/vena/control\"'")
-    sayln("  bind = SUPER SHIFT, P, exec, sh -c 'printf proxy > \"$$HOME/.config/vena/control\"'")
+    sayln("  bind = SUPER SHIFT, V, exec, sh -c 'printf show > \"${control}\"'")
+    sayln("  bind = SUPER SHIFT, P, exec, sh -c 'printf proxy > \"${control}\"'")
     sayln("")
-    sayln("  If XDG_CONFIG_HOME is set, point the file at $$XDG_CONFIG_HOME/vena/control instead.")
+    sayln("  Vena uses ${control} for this --home/XDG_CONFIG_HOME setting.")
     sayln("  Or pass --control <path> to vena-tray to use a custom control file.")
     .Ok(0)
 }

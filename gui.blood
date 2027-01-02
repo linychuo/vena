@@ -939,7 +939,7 @@ fn gui_draw(s: GuiState, mut v: ui.View<GuiAction>) {
             }
             v.text("status", clip_text(status_line, 150u64), status_txt)
             v.spacer("spacer", .Fill, .Fill)
-            v.text("hint", "Qt-free native UI · click tabs or rows · Esc/close to quit", status_txt)
+            v.text("hint", "Qt-free native UI · click tabs or rows · close hides to tray · Quit exits", status_txt)
         })
     })
 }
@@ -1017,6 +1017,12 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Pat
     let tray_quit_path = "${control_path}.quit"
     let _ = try { std.sys.write_text(tray_quit_path.clone(), "")?; true } catch { _ => false }
     let tray_child = start_tray(control_path.clone(), log_path.clone())
+    let tray_ready = true
+    let tray_error = ""
+    if tray_child is .Err(e) {
+        tray_ready = false
+        tray_error = e.clone()
+    }
     defer {
         match move tray_child {
             .Ok(child) => stop_child(move child)
@@ -1027,6 +1033,9 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Pat
     let empty = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty)
     let app = GuiState { app: initial.clone(), tab: 0u64, tun: tun }
+    if !tray_ready && app.app.notice.len() == 0 {
+        app.app.notice = "warning: $tray_error; use Quit to exit"
+    }
     let edit_child: std.Option<std.sys.IoChild> = .None
     let edit_id = ""
     let running = true
@@ -1098,6 +1107,10 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Pat
         if !keep {
             if app.exit_requested {
                 running = false
+            } else if !tray_ready {
+                // Without a tray the hidden window could never be restored.
+                app.app.notice = "cannot hide to tray: $tray_error; window kept open, use Quit to exit"
+                scene.invalidate()
             } else {
                 // Window close hides to tray; the session keeps running and
                 // tray "Show Vena" maps the window again.
@@ -1108,9 +1121,14 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, paths: Pat
         }
         if app.hide_requested {
             app.hide_requested = false
-            let _ = sh.set_visible(false)
-            app.hidden = true
-            scene.invalidate()
+            if !tray_ready {
+                app.app.notice = "cannot hide to tray: $tray_error; window kept open, use Quit to exit"
+                scene.invalidate()
+            } else {
+                let _ = sh.set_visible(false)
+                app.hidden = true
+                scene.invalidate()
+            }
         }
         if app.tun_pending {
             app.tun_pending = false
