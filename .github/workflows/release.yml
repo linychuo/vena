@@ -72,6 +72,7 @@ jobs:
           set -eu
           export PATH="$HOME/.local/blood:$PATH"
           ./scripts/setup-linux-gui.sh /tmp/vena-sysroot
+          mkdir -p bin
           cp /tmp/vena-sysroot/lib/libwgpu_native.so bin/libwgpu_native.so
           ./scripts/build-tray.sh
           BLOOD_CPU=generic BLOOD_CC=/tmp/vena-sysroot/bin/wgpu-clang blood build vena.main -o vena
