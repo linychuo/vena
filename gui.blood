@@ -47,6 +47,7 @@ pub struct GuiState {
     import_path: str = ""
     import_name: str = ""
     tun: bool = false
+    tun_pending: bool = false
 }
 
 /// What the desktop UI asks the session loop to do after it closes.
@@ -188,8 +189,13 @@ fn gui_on(mut s: GuiState, move msg: GuiAction, move cmds: ui.Cmds<GuiAction>) -
         }
         .ToggleTun => {
             s.tun = !s.tun
-            s.app.notice = if s.tun { "restarting with TUN enabled…" } else { "restarting with TUN disabled…" }
-            s.exit_requested = true
+            if s.tun {
+                s.tun_pending = true
+                s.app.notice = "checking TUN prerequisites…"
+            } else {
+                s.app.notice = "restarting with TUN disabled…"
+                s.exit_requested = true
+            }
         }
         .Hide => {
             s.hide_requested = true
@@ -997,7 +1003,7 @@ fn handle_control_command(cmd: str, mut app: GuiState) -> bool {
 /// Worker messages are drained from `inbox`; UI actions are queued in `outbox` and sent to
 /// `cmd_sink`. The loop is manual so the session keeps ownership of its channels and returns the
 /// final UI state.
-pub fn run_gui(initial: AppState, label: str, tun: bool, control_path: str, log_path: str, inbox: std.sync.Channel<Msg>, cmd_sink: std.sync.Sink<Command>) -> GuiExit needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
+pub fn run_gui(initial: AppState, label: str, tun: bool, mihomo: str, control_path: str, log_path: str, inbox: std.sync.Channel<Msg>, cmd_sink: std.sync.Sink<Command>) -> GuiExit needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let sh = ui.Window.open(1180.0, 760.0, "Vena", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() {
         return GuiExit { open_failed: true }
@@ -1098,6 +1104,20 @@ pub fn run_gui(initial: AppState, label: str, tun: bool, control_path: str, log_
             app.hidden = true
             scene.invalidate()
         }
+        if app.tun_pending {
+            app.tun_pending = false
+            match check_tun_ready(mihomo.clone()) {
+                .Ok(()) => {
+                    app.app.notice = "restarting with TUN enabled…"
+                    app.exit_requested = true
+                }
+                .Err(e) => {
+                    app.tun = false
+                    app.app.notice = "TUN unavailable: ${e}"
+                    scene.invalidate()
+                }
+            }
+        }
     }
     GuiExit {
         open_failed: false,
@@ -1142,5 +1162,15 @@ test "gui action queues system proxy command" {
     let cmds = ui.Cmds.new<GuiAction>()
     let out_cmds = gui_on(mut state, .ToggleSystemProxy, move cmds)
     assert state.outbox.len() == 1u64
+    let _ = out_cmds
+}
+
+test "gui tun toggle waits for prerequisite check" {
+    let state = GuiState { app: AppState { profile: "demo" } }
+    let cmds = ui.Cmds.new<GuiAction>()
+    let out_cmds = gui_on(mut state, .ToggleTun, move cmds)
+    assert state.tun
+    assert state.tun_pending
+    assert !state.exit_requested
     let _ = out_cmds
 }

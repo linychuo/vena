@@ -90,7 +90,7 @@ struct SessionOutcome {
     tun_changed: bool = false
 }
 
-fn run_session(opts: Options, paths: Paths, label: str) -> std.Result<SessionOutcome, str> needs {
+fn run_session(opts: Options, paths: Paths, label: str, initial_notice: str) -> std.Result<SessionOutcome, str> needs {
     http.Client,
     http.HostLookup,
     tls.Tls,
@@ -176,7 +176,7 @@ fn run_session(opts: Options, paths: Paths, label: str) -> std.Result<SessionOut
     let sink = inbox.sink()
     let cmd_inbox = std.sync.Channel.new<Command>(16)
     let cmd_sink = cmd_inbox.sink()
-    let state = AppState { profile: label.clone(), profiles: profiles }
+    let state = AppState { profile: label.clone(), profiles: profiles, notice: initial_notice.clone() }
     let rc: i32 = 1
     let switch_to = ""
     let refresh = ""
@@ -207,7 +207,7 @@ fn run_session(opts: Options, paths: Paths, label: str) -> std.Result<SessionOut
             live_worker(2u64, opts.controller_port, secret.clone(), move task_sink)
         }
         let control_path = "${paths.home}/control"
-        let g = run_gui(state, label.clone(), opts.tun, control_path, paths.log.clone(), inbox, cmd_sink)
+        let g = run_gui(state, label.clone(), opts.tun, opts.mihomo.clone(), control_path, paths.log.clone(), inbox, cmd_sink)
         if g.open_failed {
             gui_error = "cannot open the Vena GUI window (check display and Vulkan driver)"
         } else {
@@ -278,6 +278,9 @@ fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
     let paths = make_paths(opts)
     ensure_profile_dirs(paths)
     let using_external = opts.config.len() > 0
+    let pending_notice = ""
+    let rollback_tun = false
+    let rollback_to = false
     loop {
         let label = if using_external {
             "external"
@@ -287,9 +290,20 @@ fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
                 .Err(e) => return .Err(e)
             }
         }
-        let outcome = match run_session(opts, paths, label) {
-            .Ok(o) => o
+        let outcome = match run_session(opts, paths, label, pending_notice.clone()) {
+            .Ok(o) => {
+                pending_notice = ""
+                rollback_tun = false
+                o
+            }
             .Err(e) => {
+                if rollback_tun {
+                    opts.tun = rollback_to
+                    rollback_tun = false
+                    pending_notice = "TUN restart failed, reverted to TUN ${if rollback_to { "on" } else { "off" }}: ${e}"
+                    std.sys.Stdio.eprintln("vena: $e")
+                    continue
+                }
                 notify("Vena", "Vena stopped: $e")
                 return .Err(e)
             }
@@ -325,13 +339,20 @@ fn run_app(mut opts: Options) -> std.Result<u8, str> needs {
             }
         }
         if outcome.tun_changed {
+            let previous = opts.tun
             opts.tun = outcome.tun
             if outcome.tun {
                 match check_tun_ready(opts.mihomo.clone()) {
                     .Ok(()) => ()
-                    .Err(e) => return .Err(e)
+                    .Err(e) => {
+                        opts.tun = previous
+                        pending_notice = "TUN unavailable: ${e}"
+                        continue
+                    }
                 }
             }
+            rollback_to = previous
+            rollback_tun = true
             continue
         }
         if outcome.refresh.len() > 0 {
